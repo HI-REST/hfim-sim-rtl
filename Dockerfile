@@ -25,6 +25,7 @@ RUN verilator --cc --exe --build -j 4 -O2 --vpi --public-flat-rw \
  && mkdir -p /opt/hfim-rtl/bin /opt/hfim-rtl/share/picorv32 \
  && cp /tmp/obj/hfim-rtl-picorv32 /opt/hfim-rtl/bin/ \
  && /opt/hfim-rtl/bin/hfim-rtl-picorv32 --list-targets /tmp/state_elements.txt \
+        | python3 scripts/exclude.py --json designs/picorv32/exclude.txt \
         > /opt/hfim-rtl/share/picorv32/targets.json \
  && cp designs/picorv32/picorv32.v designs/picorv32/COPYING /opt/hfim-rtl/share/picorv32/ \
  && (cd /opt/hfim-rtl/share/picorv32 && sha256sum targets.json picorv32.v > SHA256SUMS) \

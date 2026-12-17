@@ -11,3 +11,6 @@ cached_insn_.*
 trace_data
 trace_valid
 latched_trace
+# x0: the core reads it as 0 (decoded_rs1 ? cpuregs[..] : 0) and never writes
+# it (writes need latched_rd != 0), so the word is dead.
+cpuregs\[0\]
