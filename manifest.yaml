@@ -8,7 +8,7 @@ version: 0.1.0
 description: >-
   HFIM's RTL testbench: PicoRV32 (YosysHQ ef203c2, RV32I) verilated with Verilator 5.030;
   bit flips and stuck-at faults on the core's state elements at a clock cycle.
-core: ">=1.18,<2"
+core: ">=1.19,<2"             # 1.19.0 is the first core with the rtl backend
 backends: [rtl]
 protocol: 1                      # the testbench's JSON contract (PROTOCOL.md)
 designs: [picorv32]              # the CPU designs this package verilates

@@ -7,4 +7,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 version=$(sed -n 's/^version: *\([^ #]*\).*/\1/p' manifest.yaml)
-docker build -t "hfim-sim-rtl:${version}" .
+revision=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+# linux/amd64 on every host, as the other packages' images: an arm64 host
+# runs it emulated.
+docker build ${DOCKER_BUILD_ARGS:-} --platform linux/amd64 \
+    --build-arg VERSION="$version" --build-arg REVISION="$revision" \
+    -t "hfim-sim-rtl:${version}" -t hfim-sim-rtl:latest .
+echo "built hfim-sim-rtl:${version}"

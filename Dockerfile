@@ -31,6 +31,17 @@ RUN verilator --cc --exe --build -j 4 -O2 --vpi --public-flat-rw \
  && (cd /opt/hfim-rtl/share/picorv32 && sha256sum targets.json picorv32.v > SHA256SUMS) \
  && rm -rf /tmp/obj /tmp/ast.json
 
+ARG VERSION=unset
+ARG REVISION=unset
+LABEL org.hfim.simulator=hfim-sim-rtl \
+      org.hfim.version=$VERSION \
+      org.opencontainers.image.title=hfim-sim-rtl \
+      org.opencontainers.image.version=$VERSION \
+      org.opencontainers.image.revision=$REVISION \
+      org.opencontainers.image.source=https://github.com/HI-REST/hfim-sim-rtl \
+      org.opencontainers.image.licenses="MIT AND ISC" \
+      org.opencontainers.image.description="PicoRV32 verilated with Verilator 5.030 and HFIM's fault-injection testbench"
+
 WORKDIR /work
 ENTRYPOINT []
 CMD ["/opt/hfim-rtl/bin/hfim-rtl-picorv32"]
