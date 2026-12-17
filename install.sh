@@ -16,6 +16,16 @@ PREFIX="${HFIM_SIM_RTL:?set HFIM_SIM_RTL to the install prefix}"
 VERILATOR_TAG=v5.030
 VERILATOR_COMMIT=d6ba65ba75de7d854d6cf1ffcd43af82a1b4e9e3
 JOBS="${HFIM_RTL_JOBS:-$(nproc)}"
+
+missing=()
+for tool in git g++ make autoconf flex bison perl python3; do
+    command -v "$tool" >/dev/null || missing+=("$tool")
+done
+if [ ${#missing[@]} -gt 0 ]; then
+    echo "hfim-sim-rtl native install needs: ${missing[*]}" >&2
+    echo "on Debian or Ubuntu: sudo apt install git g++ make autoconf flex bison perl python3" >&2
+    exit 3
+fi
 SRC="${VERILATOR_SRC:-$ROOT/build/verilator}"
 mkdir -p "$PREFIX"
 PREFIX="$(cd "$PREFIX" && pwd)"
