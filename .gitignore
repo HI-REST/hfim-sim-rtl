@@ -1,0 +1,7 @@
+# Verilator output and anything built here: the image builds its own.
+obj_dir/
+build/
+*.o
+*.a
+*.d
+__pycache__/

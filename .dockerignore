@@ -1,0 +1,6 @@
+# The image builds from designs/, tb/ and scripts/ only.
+.git
+obj_dir
+build
+tests
+*.md
