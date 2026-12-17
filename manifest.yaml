@@ -13,9 +13,8 @@ backends: [rtl]
 protocol: 1                      # the testbench's JSON contract (PROTOCOL.md)
 designs: [picorv32]              # the CPU designs this package verilates
 boards: [hfim-rtl-picorv32]      # board.yaml board.name this package simulates
-sdk:
-  toolchains:
-    riscv32: riscv64-unknown-elf-gcc   # with -march=rv32i -mabi=ilp32
+# No sdk: section: the image carries no compiler. A benchmark builds with the
+# host's riscv64-unknown-elf-gcc (hfim-sdk 1.6, --arch riscv32).
 archs:
   riscv32:
     machine: hfim-rtl-picorv32
