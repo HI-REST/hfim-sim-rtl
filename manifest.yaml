@@ -4,11 +4,11 @@
 # by HFIM's testbench, which injects one fault into a state element of the
 # design (a flip-flop or a register-file word) at a clock cycle.
 name: hfim-sim-rtl
-version: 0.1.0
+version: 0.2.0
 description: >-
   HFIM's RTL testbench: PicoRV32 (YosysHQ ef203c2, RV32I) verilated with Verilator 5.030;
   bit flips and stuck-at faults on the core's state elements at a clock cycle.
-core: ">=1.19,<2"             # 1.19.0 is the first core with the rtl backend
+core: ">=1.19.3,<2"           # 1.19.3: the native form, and one injection per Server job
 backends: [rtl]
 protocol: 1                      # the testbench's JSON contract (PROTOCOL.md)
 designs: [picorv32]              # the CPU designs this package verilates
@@ -24,14 +24,16 @@ archs:
     ram_base: "0x0"
     ram_size: "0x20000"
     exit_device: "0x100000"      # the sifive_test word hfim-sdk's fim_exit() writes
-    targets: /opt/hfim-rtl/share/picorv32/targets.json
+    targets: share/picorv32/targets.json   # under the form's root
 runtime:
   docker:
-    image: hfim-sim-rtl:0.1.0
+    image: hfim-sim-rtl:0.2.0
     root: /opt/hfim-rtl
     binary:
       riscv32: /opt/hfim-rtl/bin/hfim-rtl-picorv32
-    prebuilt:
-      ref: ghcr.io/hi-rest/hfim-sim-rtl@sha256:46b3d9dbc4803f478aa611a7a10f69bfe67f48d17d08d554317ecd043a1ebd39
-      platforms: [linux/amd64, linux/arm64]   # amd64 on every host, as hfim-sim-gem5
+  native:
+    install: install.sh      # Verilator 5.030 from source, then the testbench
+    root: ${HFIM_SIM_RTL}
+    binary:
+      riscv32: ${HFIM_SIM_RTL}/bin/hfim-rtl-picorv32
 firmware: []
