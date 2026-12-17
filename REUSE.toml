@@ -1,0 +1,13 @@
+version = 1
+
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 HI-REST and the HFIM contributors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "designs/picorv32/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2015 Claire Xenia Wolf <claire@yosyshq.com>"
+SPDX-License-Identifier = "ISC"

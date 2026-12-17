@@ -1,0 +1,13 @@
+# State elements of picorv32 that are not fault targets: simulation and
+# debug-only registers (the disassembly strings, the dbg_* and q_/cached_insn
+# copies of the decoded instruction) and the trace port, which this design's
+# parameters leave off (ENABLE_TRACE=0). None of them feeds the core's
+# architectural state or its memory interface.
+# One regular expression per line, matched against the whole name.
+dbg_.*
+.*ascii.*
+q_insn_.*
+cached_insn_.*
+trace_data
+trace_valid
+latched_trace

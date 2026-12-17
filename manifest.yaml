@@ -1,0 +1,35 @@
+# hfim-sim-rtl manifest. Read by hfim at campaign setup.
+#
+# HFIM's RTL backend: a Verilog CPU design verilated with Verilator, driven
+# by HFIM's testbench, which injects one fault into a state element of the
+# design (a flip-flop or a register-file word) at a clock cycle.
+name: hfim-sim-rtl
+version: 0.1.0
+description: >-
+  HFIM's RTL testbench: PicoRV32 (YosysHQ ef203c2, RV32I) verilated with Verilator 5.030;
+  bit flips and stuck-at faults on the core's state elements at a clock cycle.
+core: ">=1.18,<2"
+backends: [rtl]
+protocol: 1                      # the testbench's JSON contract (PROTOCOL.md)
+designs: [picorv32]              # the CPU designs this package verilates
+boards: [hfim-rtl-picorv32]      # board.yaml board.name this package simulates
+sdk:
+  toolchains:
+    riscv32: riscv64-unknown-elf-gcc   # with -march=rv32i -mabi=ilp32
+archs:
+  riscv32:
+    machine: hfim-rtl-picorv32
+    cpu: picorv32
+    cpus: [picorv32]
+    design: picorv32
+    ram_base: "0x0"
+    ram_size: "0x20000"
+    exit_device: "0x100000"      # the sifive_test word hfim-sdk's fim_exit() writes
+    targets: /opt/hfim-rtl/share/picorv32/targets.json
+runtime:
+  docker:
+    image: hfim-sim-rtl:0.1.0
+    root: /opt/hfim-rtl
+    binary:
+      riscv32: /opt/hfim-rtl/bin/hfim-rtl-picorv32
+firmware: []
