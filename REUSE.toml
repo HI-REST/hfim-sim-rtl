@@ -7,7 +7,7 @@ SPDX-FileCopyrightText = "2026 HI-REST and the HFIM contributors"
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
-path = "designs/picorv32/**"
+path = ["designs/picorv32/picorv32.v", "designs/picorv32/COPYING"]
 precedence = "override"
 SPDX-FileCopyrightText = "2015 Claire Xenia Wolf <claire@yosyshq.com>"
 SPDX-License-Identifier = "ISC"
