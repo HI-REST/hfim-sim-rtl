@@ -31,4 +31,7 @@ runtime:
     root: /opt/hfim-rtl
     binary:
       riscv32: /opt/hfim-rtl/bin/hfim-rtl-picorv32
+    prebuilt:
+      ref: ghcr.io/hi-rest/hfim-sim-rtl@sha256:46b3d9dbc4803f478aa611a7a10f69bfe67f48d17d08d554317ecd043a1ebd39
+      platforms: [linux/amd64, linux/arm64]   # amd64 on every host, as hfim-sim-gem5
 firmware: []
