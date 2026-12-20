@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 HI-REST and the HFIM contributors
+# SPDX-License-Identifier: MIT
+#
+# The flip-flops of picorv32 that nothing the testbench observes depends on,
+# with the parameters and port ties of tb_env.v. Run by
+# scripts/dead_elements.sh in a directory holding picorv32.v and tb_env.v.
+#
+# base.json: every flip-flop, right after proc (each one's Q is the bits of
+# its Verilog variable). final.json: the ones left after removing logic that
+# reaches no output. Only passes that drop logic without fanout or fold
+# constants (the parameters, the tied inputs) run: no opt_dff, opt_merge,
+# fsm, share or wreduce, which would remove or merge a flip-flop for its
+# value (a constant one, two equal ones) and not for its fanout, and a fault
+# changes the value. -keepdc keeps the meaning of 'bx bits, which Verilator
+# simulates as a fixed value. techmap splits every cell into bits, so a flop
+# survives bit by bit.
+read_verilog picorv32.v tb_env.v
+hierarchy -check -top hfim_tb_env
+proc
+flatten
+memory_collect
+write_json base.json
+opt_expr -keepdc
+opt_clean
+techmap
+opt_expr -keepdc
+opt_clean
+opt_expr -keepdc
+opt_clean
+write_json final.json
