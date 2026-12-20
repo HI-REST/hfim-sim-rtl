@@ -11,6 +11,7 @@
 //
 //   hfim-rtl-picorv32 --program <elf|hex> [--max-cycles N] [--init-addr A]
 //                     [--observe ADDR:SIZE]... [--fault TARGET:BIT:CYCLE:MODEL]
+//                     [--read-trace]
 //   hfim-rtl-picorv32 --list-targets <names file>
 //
 // MODEL is bitflip (XOR once after the rising edge of CYCLE), stuck0 or stuck1
@@ -191,6 +192,67 @@ static void apply(Fault& f, Vpicorv32* top) {
     }
 }
 
+// -- read trace ------------------------------------------------------------
+
+// --read-trace: the targets this run never reads, among the elements whose
+// every read the testbench sees. Until a fault's element is read the run is
+// the fault-free one, so a fault on an element the golden never reads is
+// masked. A register-file word is read through the two read ports
+// (cpuregs[decoded_rs1], cpuregs[decoded_rs2], ENABLE_REGS_DUALPORT),
+// combinationally, whatever the instruction: every index those flops hold
+// at any cycle counts as read. count_cycle and count_instr are read only
+// into reg_out in cpu_state_ld_rs1 under instr_rdcycle[h] and instr_rdinstr[h]:
+// a counter counts as read at any cycle that state and one of its flags hold
+// together. No other element is judged.
+
+static const uint32_t CPU_STATE_LD_RS1 = 0x20;  // picorv32.v cpu_state_ld_rs1
+
+struct ReadTrace {
+    bool on = false;
+    std::vector<Element> el;  // decoded_rs1, decoded_rs2, cpu_state, the four rd flags
+    std::vector<bool> word_read;
+    bool cycle_read = false, instr_read = false;
+};
+
+static void trace_start(ReadTrace& t) {
+    for (const char* n : {"decoded_rs1", "decoded_rs2", "cpu_state", "instr_rdcycle", "instr_rdcycleh",
+                          "instr_rdinstr", "instr_rdinstrh"}) {
+        Element e;
+        e.name = n;
+        if (!resolve(e)) usage_error(std::string("--read-trace: no state element ") + n);
+        t.el.push_back(e);
+    }
+    std::string full = std::string(SCOPE) + "cpuregs";
+    vpiHandle mem = vpi_handle_by_name((PLI_BYTE8*)full.c_str(), nullptr);
+    if (!mem) usage_error("--read-trace: no register file cpuregs");
+    t.word_read.assign(vpi_get(vpiSize, mem), false);
+}
+
+static void trace_sample(ReadTrace& t) {
+    uint32_t v[7];
+    for (int i = 0; i < 7; i++) v[i] = read_words(t.el[i])[0];
+    for (int i = 0; i < 2; i++)
+        if (v[i] < t.word_read.size()) t.word_read[v[i]] = true;
+    if (v[2] == CPU_STATE_LD_RS1) {
+        t.cycle_read = t.cycle_read || v[3] || v[4];
+        t.instr_read = t.instr_read || v[5] || v[6];
+    }
+}
+
+static std::string trace_json(const ReadTrace& t) {
+    std::string o = "{\"elements\": [\"cpuregs\", \"count_cycle\", \"count_instr\"], \"never_read\": [";
+    bool first = true;
+    auto add = [&](const std::string& n) {
+        o += (first ? "" : ", ") + json_str(n);
+        first = false;
+    };
+    for (size_t i = 0; i < t.word_read.size(); i++)
+        if (!t.word_read[i]) add("cpuregs[" + std::to_string(i) + "]");
+    if (!t.cycle_read) add("count_cycle");
+    if (!t.instr_read) add("count_instr");
+    return o + "]}";
+}
+
 // -- program ---------------------------------------------------------------
 
 static bool load_hex(const std::string& path, std::vector<uint32_t>& ram) {
@@ -282,6 +344,7 @@ int main(int argc, char** argv) {
     long long init_addr = -1;
     std::vector<Observe> observe;
     Fault fault;
+    ReadTrace trace;
     bool list = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -302,6 +365,7 @@ int main(int argc, char** argv) {
                 usage_error("--observe " + v + " is not inside the RAM");
             observe.push_back(o);
         } else if (a == "--fault") fault = parse_fault(next());
+        else if (a == "--read-trace") trace.on = true;
         else if (a == "--list-targets") {
             list = true;
             names_file = next();
@@ -328,6 +392,11 @@ int main(int argc, char** argv) {
         if (fault.bit < 0 || fault.bit >= fault.el.width)
             usage_error("bit " + std::to_string(fault.bit) + " outside " + fault.el.name + " (width " +
                         std::to_string(fault.el.width) + ")");
+    }
+
+    if (trace.on) {
+        trace_start(trace);
+        trace_sample(trace);
     }
 
     std::vector<uint32_t> ram(RAM_BYTES / 4, 0);
@@ -399,6 +468,7 @@ int main(int argc, char** argv) {
 
         if (fault.on && cycle >= fault.cycle && (fault.model != BITFLIP || cycle == fault.cycle))
             apply(fault, top.get());
+        if (trace.on) trace_sample(trace);
 
         if (top->resetn && top->trap) {
             status = "crash";
@@ -439,6 +509,7 @@ int main(int argc, char** argv) {
                  ", \"reapplied\": " + std::to_string(fault.reapplied);
         o += "}";
     }
+    if (trace.on) o += ", \"read_trace\": " + trace_json(trace);
     o += "}";
     printf("%s\n", o.c_str());
     return 0;

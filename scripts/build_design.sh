@@ -24,8 +24,12 @@ python3 scripts/state_elements.py "$WORK/ast.json" picorv32 \
     -Wno-fatal -Wno-lint -Wno-style --top-module picorv32 -Mdir "$WORK/obj" \
     designs/picorv32/picorv32.v "$PWD/tb/tb_picorv32.cpp" -o hfim-rtl-picorv32
 cp "$WORK/obj/hfim-rtl-picorv32" "$PREFIX/bin/"
+# The targets Yosys finds dead with these parameters (no -G above: the
+# defaults, as designs/picorv32/tb_env.v) are tagged "dead": "param" from the
+# committed designs/picorv32/dead.txt (scripts/dead_elements.sh).
 "$PREFIX/bin/hfim-rtl-picorv32" --list-targets "$WORK/state_elements.txt" \
     | python3 scripts/exclude.py --json designs/picorv32/exclude.txt \
+    | python3 scripts/dead.py tag designs/picorv32/dead.txt \
     > "$PREFIX/share/picorv32/targets.json"
 cp designs/picorv32/picorv32.v designs/picorv32/COPYING "$PREFIX/share/picorv32/"
 (cd "$PREFIX/share/picorv32" && sha256sum targets.json picorv32.v > SHA256SUMS)
