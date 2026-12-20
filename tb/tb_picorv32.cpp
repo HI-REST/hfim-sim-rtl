@@ -337,7 +337,11 @@ struct Run {
 struct Sim {
     std::unique_ptr<VerilatedContext> ctx;
     std::unique_ptr<Vpicorv32> top;
-    Sim() : ctx(std::make_unique<VerilatedContext>()), top(std::make_unique<Vpicorv32>(ctx.get())) {
+    Sim() : ctx(std::make_unique<VerilatedContext>()) {
+        // The model is single-threaded: without this the context starts a
+        // pool of one thread per host core, for every model.
+        ctx->threads(1);
+        top = std::make_unique<Vpicorv32>(ctx.get());
         top->clk = 0;
         top->resetn = 0;
         top->mem_ready = 0;
