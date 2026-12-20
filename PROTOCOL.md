@@ -3,22 +3,27 @@
 `hfim-rtl-<design>` runs one program from reset with at most one fault and
 prints one JSON object as the last line of its stdout. HFIM reads it with
 `fim/core/rtl_protocol.py`. The manifest's `protocol: 1` names this contract.
+With `--batch` (0.3.0, the manifest's `batch: true`) one process runs fault
+after fault and prints one such object per fault (see [Batch mode](#batch-mode)).
 
 ## Command line
 
 ```text
-hfim-rtl-picorv32 --program <elf|hex> [--max-cycles N] [--init-addr A]
+hfim-rtl-picorv32 --program <elf|hex|-> [--max-cycles N] [--init-addr A]
                   [--observe ADDR:SIZE]... [--fault TARGET:BIT:CYCLE:MODEL]
+hfim-rtl-picorv32 --batch --program <elf|hex|-> [--max-cycles N] [--init-addr A]
+                  [--observe ADDR:SIZE]...
 hfim-rtl-picorv32 --list-targets <names file>
 ```
 
 | Option | Meaning |
 |---|---|
-| `--program` | a 32-bit RISC-V ELF (every PT_LOAD segment in RAM, entry 0x0) or a hex file of 32-bit words |
+| `--program` | a 32-bit RISC-V ELF (every PT_LOAD segment in RAM, entry 0x0) or a hex file of 32-bit words; `-` reads it from stdin: a line with its size in bytes (decimal), then the bytes |
 | `--max-cycles` | the cycle at which the run stops as `timeout` (default 1000000) |
 | `--init-addr` | the address whose first instruction fetch is reported as `fim_init_cycle` |
 | `--observe` | bytes of RAM read at the end of the run, reported in `observed` |
 | `--fault` | `TARGET`: a state element (`reg_pc`, `cpuregs[10]`); `BIT`: inside its width; `CYCLE`: from 0; `MODEL`: `bitflip`, `stuck0`, `stuck1` |
+| `--batch` | the faults come on stdin, one per line (no `--fault`) |
 
 Cycle 0 is the first rising edge with `resetn` high (after 10 reset cycles).
 `bitflip` XORs the bit once, right after the rising edge of `CYCLE`. `stuck0`
@@ -55,4 +60,37 @@ Any other access is a bus error: the run ends as `crash`.
 | `fault.reapplied` | stuck-at: the later edges where the bit had to be forced again |
 
 The testbench exits with 2, and prints no JSON, on a bad option, an unknown
-target or a bit outside its width.
+target or a bit outside its width (in batch mode a bad fault line is an
+error line instead).
+
+## Batch mode
+
+```text
+hfim-rtl-picorv32 --batch --program - --max-cycles 8510 --init-addr 0x64 --observe 0x2e4:4
+```
+
+stdin, with `--program -`: the program first (its size in bytes on a line,
+then the bytes), then one fault per line, `TARGET:BIT:CYCLE:MODEL` as the
+value of `--fault`. With `--program <file>` stdin holds the fault lines
+only. The program and the options on the command line hold for every fault.
+
+For each line the testbench builds a new model (a new `VerilatedContext` and
+`Vpicorv32`, the RAM loaded again), runs the program from reset with that
+fault and prints one result line, then flushes stdout. PicoRV32 resets
+neither its register file nor many of its flops, so no state is carried from
+one fault to the next: the line is byte for byte the one the same command
+line with `--fault` prints. The process exits with 0 at the end of stdin.
+
+A line the testbench cannot run (not `TARGET:BIT:CYCLE:MODEL`, an unknown
+target, a bit outside its width) is answered by an error line, and the next
+line is read:
+
+```json
+{"protocol": 1, "error": "no state element nope", "line": "nope:1:3:bitflip"}
+```
+
+A record has `status`, an error line has `error` and no `status`. A bad
+option or program is still an exit with 2 before the first line.
+
+In the docker form the client runs `docker run -i` and writes the program and
+the fault lines to the container's stdin: no file of the client is mounted.

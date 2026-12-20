@@ -9,9 +9,19 @@
 // reports the value it read before and after the write; HFIM decides whether
 // that is the fault it asked for.
 //
-//   hfim-rtl-picorv32 --program <elf|hex> [--max-cycles N] [--init-addr A]
+// With --batch one process runs fault after fault: each line of stdin is a
+// fault, run from reset on a new model (a new VerilatedContext and Vpicorv32,
+// the RAM reloaded), answered by one JSON line, the record the one-fault mode
+// prints for it.
+//
+//   hfim-rtl-picorv32 --program <elf|hex|-> [--max-cycles N] [--init-addr A]
 //                     [--observe ADDR:SIZE]... [--fault TARGET:BIT:CYCLE:MODEL]
+//   hfim-rtl-picorv32 --batch --program <elf|hex|-> [--max-cycles N] [--init-addr A]
+//                     [--observe ADDR:SIZE]...
 //   hfim-rtl-picorv32 --list-targets <names file>
+//
+// --program - reads the program from stdin: a line with its size in bytes,
+// then the bytes (in batch mode, before the fault lines).
 //
 // MODEL is bitflip (XOR once after the rising edge of CYCLE), stuck0 or stuck1
 // (the bit forced after every rising edge from CYCLE to the end of the run).
@@ -31,6 +41,7 @@
 #include <iterator>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -48,6 +59,12 @@ static void usage_error(const std::string& msg) {
     exit(2);
 }
 
+// A fault the testbench cannot run: a usage error in the one-fault mode, an
+// error line in batch mode.
+struct BadFault : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 static std::string hex32(uint32_t v) {
     char b[16];
     snprintf(b, sizeof b, "0x%x", v);
@@ -57,6 +74,13 @@ static std::string hex32(uint32_t v) {
 static std::string json_str(const std::string& s) {
     std::string o = "\"";
     for (char c : s) {
+        if ((unsigned char)c < 0x20) {
+            // Only an error line can hold one (a fault line as it was read).
+            char b[8];
+            snprintf(b, sizeof b, "\\u%04x", (unsigned char)c);
+            o += b;
+            continue;
+        }
         if (c == '"' || c == '\\') o += '\\';
         o += c;
     }
@@ -84,9 +108,16 @@ static vpiHandle lookup(const std::string& name) {
     full = base.rfind("TOP.", 0) == 0 ? base : SCOPE + base;
     vpiHandle h = vpi_handle_by_name((PLI_BYTE8*)full.c_str(), nullptr);
     if (!h) return nullptr;
-    if (idx >= 0) return vpi_handle_by_index(h, (PLI_INT32)idx);
+    if (idx >= 0) {
+        vpiHandle w = vpi_handle_by_index(h, (PLI_INT32)idx);
+        vpi_release_handle(h);
+        return w;
+    }
     // A whole memory is not one element: name a word.
-    if (vpi_get(vpiType, h) == vpiMemory) return nullptr;
+    if (vpi_get(vpiType, h) == vpiMemory) {
+        vpi_release_handle(h);
+        return nullptr;
+    }
     return h;
 }
 
@@ -156,7 +187,7 @@ static Fault parse_fault(const std::string& spec) {
     std::stringstream ss(spec);
     std::string p;
     while (std::getline(ss, p, ':')) parts.push_back(p);
-    if (parts.size() != 4) usage_error("--fault is TARGET:BIT:CYCLE:MODEL, got " + spec);
+    if (parts.size() != 4) throw BadFault("--fault is TARGET:BIT:CYCLE:MODEL, got " + spec);
     f.on = true;
     f.el.name = parts[0];
     f.bit = atoi(parts[1].c_str());
@@ -164,9 +195,9 @@ static Fault parse_fault(const std::string& spec) {
     if (parts[3] == "bitflip") f.model = BITFLIP;
     else if (parts[3] == "stuck0") f.model = STUCK0;
     else if (parts[3] == "stuck1") f.model = STUCK1;
-    else usage_error("fault model must be bitflip, stuck0 or stuck1, got " + parts[3]);
+    else throw BadFault("fault model must be bitflip, stuck0 or stuck1, got " + parts[3]);
     f.model_name = parts[3] == "bitflip" ? "bitflip" : parts[3] == "stuck0" ? "stuck0" : "stuck1";
-    if (f.cycle < 0) usage_error("fault cycle must be >= 0");
+    if (f.cycle < 0) throw BadFault("fault cycle must be >= 0");
     return f;
 }
 
@@ -193,9 +224,8 @@ static void apply(Fault& f, Vpicorv32* top) {
 
 // -- program ---------------------------------------------------------------
 
-static bool load_hex(const std::string& path, std::vector<uint32_t>& ram) {
-    std::ifstream f(path);
-    if (!f) return false;
+static void load_hex(const std::vector<char>& img, std::vector<uint32_t>& ram) {
+    std::istringstream f(std::string(img.begin(), img.end()));
     std::string line;
     size_t i = 0;
     while (std::getline(f, line)) {
@@ -203,7 +233,6 @@ static bool load_hex(const std::string& path, std::vector<uint32_t>& ram) {
         if (i >= ram.size()) usage_error("hex program larger than RAM");
         ram[i++] = (uint32_t)strtoul(line.c_str(), nullptr, 16);
     }
-    return true;
 }
 
 static void load_elf(const std::vector<char>& img, std::vector<uint32_t>& ram) {
@@ -227,12 +256,29 @@ static void load_elf(const std::vector<char>& img, std::vector<uint32_t>& ram) {
     }
 }
 
-static void load_program(const std::string& path, std::vector<uint32_t>& ram) {
+// The program's bytes: a file, or with "-" a line on stdin with the size in
+// bytes and then the bytes.
+static std::vector<char> read_program(const std::string& path) {
+    if (path == "-") {
+        char line[32];
+        char* end = nullptr;
+        if (!fgets(line, sizeof line, stdin)) usage_error("--program -: no size line on stdin");
+        long long n = strtoll(line, &end, 10);
+        if (end == line || (*end != '\n' && *end != '\0') || n <= 0 || n > 64 * 1024 * 1024)
+            usage_error("--program -: the first line of stdin must be the program's size in bytes");
+        std::vector<char> img((size_t)n);
+        if (fread(img.data(), 1, img.size(), stdin) != img.size())
+            usage_error("--program -: stdin ended before " + std::to_string(n) + " bytes");
+        return img;
+    }
     std::ifstream f(path, std::ios::binary);
     if (!f) usage_error("cannot open program " + path);
-    std::vector<char> img((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return std::vector<char>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+static void load_program(const std::vector<char>& img, std::vector<uint32_t>& ram) {
     if (img.size() >= 4 && memcmp(img.data(), ELFMAG, SELFMAG) == 0) load_elf(img, ram);
-    else if (!load_hex(path, ram)) usage_error("cannot read hex program " + path);
+    else load_hex(img, ram);
 }
 
 // -- main ------------------------------------------------------------------
@@ -276,62 +322,53 @@ static int list_targets(const std::string& names_file) {
     return 0;
 }
 
-int main(int argc, char** argv) {
-    std::string program, names_file;
+// What every run of one process shares: the program and the fixed options.
+struct Run {
+    std::vector<uint32_t> ram;  // the RAM at reset, the program loaded
     long long max_cycles = 1000000;
     long long init_addr = -1;
     std::vector<Observe> observe;
-    Fault fault;
-    bool list = false;
-    for (int i = 1; i < argc; i++) {
-        std::string a = argv[i];
-        auto next = [&]() -> std::string {
-            if (i + 1 >= argc) usage_error("missing value for " + a);
-            return argv[++i];
-        };
-        if (a == "--program") program = next();
-        else if (a == "--max-cycles") max_cycles = atoll(next().c_str());
-        else if (a == "--init-addr") init_addr = strtoll(next().c_str(), nullptr, 0);
-        else if (a == "--observe") {
-            std::string v = next();
-            size_t c = v.find(':');
-            if (c == std::string::npos) usage_error("--observe is ADDR:SIZE");
-            Observe o{(uint32_t)strtoul(v.substr(0, c).c_str(), nullptr, 0),
-                      (uint32_t)strtoul(v.substr(c + 1).c_str(), nullptr, 0)};
-            if (o.size == 0 || (uint64_t)o.addr + o.size > RAM_BYTES)
-                usage_error("--observe " + v + " is not inside the RAM");
-            observe.push_back(o);
-        } else if (a == "--fault") fault = parse_fault(next());
-        else if (a == "--list-targets") {
-            list = true;
-            names_file = next();
-        } else usage_error("unknown argument " + a);
+};
+
+// A new model at reset: no state is carried from one run to the next.
+// PicoRV32 resets neither cpuregs nor many of its flops, so the batch mode
+// builds the context and the model again for every fault rather than
+// asserting resetn on the one it has.
+struct Sim {
+    std::unique_ptr<VerilatedContext> ctx;
+    std::unique_ptr<Vpicorv32> top;
+    Sim() : ctx(std::make_unique<VerilatedContext>()), top(std::make_unique<Vpicorv32>(ctx.get())) {
+        top->clk = 0;
+        top->resetn = 0;
+        top->mem_ready = 0;
+        top->mem_rdata = 0;
+        top->pcpi_wr = 0;
+        top->pcpi_rd = 0;
+        top->pcpi_wait = 0;
+        top->pcpi_ready = 0;
+        top->irq = 0;
+        top->eval();
     }
-
-    auto ctx = std::make_unique<VerilatedContext>();
-    auto top = std::make_unique<Vpicorv32>(ctx.get());
-    top->clk = 0;
-    top->resetn = 0;
-    top->mem_ready = 0;
-    top->mem_rdata = 0;
-    top->pcpi_wr = 0;
-    top->pcpi_rd = 0;
-    top->pcpi_wait = 0;
-    top->pcpi_ready = 0;
-    top->irq = 0;
-    top->eval();
-
-    if (list) return list_targets(names_file);
-    if (program.empty()) usage_error("--program is required");
-    if (fault.on) {
-        if (!resolve(fault.el)) usage_error("no state element " + fault.el.name);
-        if (fault.bit < 0 || fault.bit >= fault.el.width)
-            usage_error("bit " + std::to_string(fault.bit) + " outside " + fault.el.name + " (width " +
-                        std::to_string(fault.el.width) + ")");
+    ~Sim() {
+        top.reset();
+        ctx.reset();
     }
+};
 
-    std::vector<uint32_t> ram(RAM_BYTES / 4, 0);
-    load_program(program, ram);
+// Resolve the fault's target on the model just built.
+static void resolve_fault(Fault& fault) {
+    if (!fault.on) return;
+    if (!resolve(fault.el)) throw BadFault("no state element " + fault.el.name);
+    if (fault.bit < 0 || fault.bit >= fault.el.width)
+        throw BadFault("bit " + std::to_string(fault.bit) + " outside " + fault.el.name + " (width " +
+                       std::to_string(fault.el.width) + ")");
+}
+
+// One run from reset on `m`, with the fault resolved on it; its JSON record.
+static std::string simulate(const Run& run, Fault& fault, Sim& m) {
+    Vpicorv32* top = m.top.get();
+    const long long max_cycles = run.max_cycles, init_addr = run.init_addr;
+    std::vector<uint32_t> ram = run.ram;
 
     std::string status = "timeout", crash_reason;
     long long exit_code = -1, fim_init_cycle = -1;
@@ -398,7 +435,7 @@ int main(int argc, char** argv) {
         top->eval();
 
         if (fault.on && cycle >= fault.cycle && (fault.model != BITFLIP || cycle == fault.cycle))
-            apply(fault, top.get());
+            apply(fault, top);
 
         if (top->resetn && top->trap) {
             status = "crash";
@@ -418,14 +455,14 @@ int main(int argc, char** argv) {
     o += ", \"mmio_result\": " + (have_result ? json_str(hex32(mmio_result)) : std::string("null"));
     o += ", \"observed\": {";
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(ram.data());
-    for (size_t i = 0; i < observe.size(); i++) {
+    for (size_t i = 0; i < run.observe.size(); i++) {
         std::string h;
-        for (uint32_t k = 0; k < observe[i].size; k++) {
+        for (uint32_t k = 0; k < run.observe[i].size; k++) {
             char b[4];
-            snprintf(b, sizeof b, "%02x", bytes[observe[i].addr + k]);
+            snprintf(b, sizeof b, "%02x", bytes[run.observe[i].addr + k]);
             h += b;
         }
-        o += (i ? ", " : "") + json_str(hex32(observe[i].addr)) + ": " + json_str(h);
+        o += (i ? ", " : "") + json_str(hex32(run.observe[i].addr)) + ": " + json_str(h);
     }
     o += "}, \"fault\": ";
     if (!fault.on) {
@@ -440,6 +477,98 @@ int main(int argc, char** argv) {
         o += "}";
     }
     o += "}";
-    printf("%s\n", o.c_str());
+    return o;
+}
+
+// Batch mode: one fault per line of stdin, each run from reset on a new
+// model, each answered by one line, flushed. A line the testbench cannot
+// run is answered by an error record, and the next line is read.
+static int batch(const Run& run) {
+    std::string line;
+    int c;
+    while (true) {
+        line.clear();
+        while ((c = fgetc(stdin)) != EOF && c != '\n') line += (char)c;
+        if (c == EOF && line.empty()) break;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string o;
+        try {
+            Fault fault = parse_fault(line);
+            Sim m;
+            try {
+                resolve_fault(fault);
+                o = simulate(run, fault, m);
+            } catch (...) {
+                if (fault.el.h) vpi_release_handle(fault.el.h);
+                throw;
+            }
+            if (fault.el.h) vpi_release_handle(fault.el.h);
+        } catch (const BadFault& e) {
+            o = "{\"protocol\": " + std::to_string(PROTOCOL) + ", \"error\": " + json_str(e.what()) +
+                ", \"line\": " + json_str(line) + "}";
+        }
+        printf("%s\n", o.c_str());
+        fflush(stdout);
+        if (c == EOF) break;
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    std::string program, names_file;
+    Run run;
+    Fault fault;
+    bool list = false, batch_mode = false;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) usage_error("missing value for " + a);
+            return argv[++i];
+        };
+        if (a == "--program") program = next();
+        else if (a == "--max-cycles") run.max_cycles = atoll(next().c_str());
+        else if (a == "--init-addr") run.init_addr = strtoll(next().c_str(), nullptr, 0);
+        else if (a == "--observe") {
+            std::string v = next();
+            size_t c = v.find(':');
+            if (c == std::string::npos) usage_error("--observe is ADDR:SIZE");
+            Observe o{(uint32_t)strtoul(v.substr(0, c).c_str(), nullptr, 0),
+                      (uint32_t)strtoul(v.substr(c + 1).c_str(), nullptr, 0)};
+            if (o.size == 0 || (uint64_t)o.addr + o.size > RAM_BYTES)
+                usage_error("--observe " + v + " is not inside the RAM");
+            run.observe.push_back(o);
+        } else if (a == "--fault") {
+            try {
+                fault = parse_fault(next());
+            } catch (const BadFault& e) {
+                usage_error(e.what());
+            }
+        } else if (a == "--batch") batch_mode = true;
+        else if (a == "--list-targets") {
+            list = true;
+            names_file = next();
+        } else usage_error("unknown argument " + a);
+    }
+
+    if (batch_mode) {
+        if (list || fault.on) usage_error("--batch reads its faults from stdin: no --fault or --list-targets");
+        if (program.empty()) usage_error("--program is required");
+        run.ram.assign(RAM_BYTES / 4, 0);
+        load_program(read_program(program), run.ram);
+        return batch(run);
+    }
+
+    Sim m;
+    if (list) return list_targets(names_file);
+    if (program.empty()) usage_error("--program is required");
+    try {
+        resolve_fault(fault);
+    } catch (const BadFault& e) {
+        usage_error(e.what());
+    }
+
+    run.ram.assign(RAM_BYTES / 4, 0);
+    load_program(read_program(program), run.ram);
+    printf("%s\n", simulate(run, fault, m).c_str());
     return 0;
 }
