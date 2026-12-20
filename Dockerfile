@@ -12,24 +12,8 @@ COPY tb /src/tb
 COPY scripts /src/scripts
 WORKDIR /src
 
-# The state elements: variables assigned with a non-blocking assignment,
-# from Verilator's own AST, minus the design's exclusions.
-RUN verilator --json-only --json-only-output /tmp/ast.json -Wno-fatal -Wno-lint -Wno-style \
-        --top-module picorv32 designs/picorv32/picorv32.v \
- && python3 scripts/state_elements.py /tmp/ast.json picorv32 \
-        | python3 scripts/exclude.py designs/picorv32/exclude.txt > /tmp/state_elements.txt
-
-RUN verilator --cc --exe --build -j 4 -O2 --vpi --public-flat-rw \
-        -Wno-fatal -Wno-lint -Wno-style --top-module picorv32 -Mdir /tmp/obj \
-        designs/picorv32/picorv32.v tb/tb_picorv32.cpp -o hfim-rtl-picorv32 \
- && mkdir -p /opt/hfim-rtl/bin /opt/hfim-rtl/share/picorv32 \
- && cp /tmp/obj/hfim-rtl-picorv32 /opt/hfim-rtl/bin/ \
- && /opt/hfim-rtl/bin/hfim-rtl-picorv32 --list-targets /tmp/state_elements.txt \
-        | python3 scripts/exclude.py --json designs/picorv32/exclude.txt \
-        > /opt/hfim-rtl/share/picorv32/targets.json \
- && cp designs/picorv32/picorv32.v designs/picorv32/COPYING /opt/hfim-rtl/share/picorv32/ \
- && (cd /opt/hfim-rtl/share/picorv32 && sha256sum targets.json picorv32.v > SHA256SUMS) \
- && rm -rf /tmp/obj /tmp/ast.json
+# The testbench and the target list, as install.sh builds the native form.
+RUN scripts/build_design.sh verilator /opt/hfim-rtl /tmp/hfim-rtl-build
 
 ARG VERSION=unset
 ARG REVISION=unset
