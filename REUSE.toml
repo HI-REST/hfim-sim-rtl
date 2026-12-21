@@ -17,3 +17,9 @@ path = "designs/c906/openc906/**"
 precedence = "override"
 SPDX-FileCopyrightText = "2020-2021 T-Head Semiconductor Co., Ltd."
 SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "designs/c906/patches/**"
+precedence = "override"
+SPDX-FileCopyrightText = ["2020-2021 T-Head Semiconductor Co., Ltd.", "2026 HI-REST and the HFIM contributors"]
+SPDX-License-Identifier = "Apache-2.0"

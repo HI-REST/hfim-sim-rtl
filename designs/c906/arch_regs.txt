@@ -1,8 +1,10 @@
 # The architectural registers among the C906's targets: <ISA name> <target>.
 # scripts/arch_regs.py tags each target with "arch_reg": <ISA name>. x0 is
-# no state element (the register file has no entry 0). The write port of
-# x<N> is wb0_vld[N] of aq_idu_id_gpr; each register is one gated 64-bit
-# flop bank, aq_idu_id_gpr_gated_reg_<N>.reg_dout.
+# no state element (the register file has no entry 0). x<N> is written by
+# either of the register file's two write ports, wb0_vld[N] (results at
+# retire) and wb1_vld[N] (load data, which may land after the load
+# retired); each register is one gated 64-bit flop bank,
+# aq_idu_id_gpr_gated_reg_<N>.reg_dout.
 x1 x_cpu_top.x_aq_top_0.x_aq_core.x_aq_idu_top.x_aq_idu_id_gpr.x_aq_idu_id_gpr_gated_reg_1.reg_dout
 x2 x_cpu_top.x_aq_top_0.x_aq_core.x_aq_idu_top.x_aq_idu_id_gpr.x_aq_idu_id_gpr_gated_reg_2.reg_dout
 x3 x_cpu_top.x_aq_top_0.x_aq_core.x_aq_idu_top.x_aq_idu_id_gpr.x_aq_idu_id_gpr_gated_reg_3.reg_dout
