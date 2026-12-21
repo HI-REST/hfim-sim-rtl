@@ -281,6 +281,26 @@ Every option above means the same; what differs:
   encoding (equal states encode to equal bytes). A checkpoint file of
   `mmult` (108,325 cycles) is about 20 MB: 64 checkpoints of about 300 KB
   of model state.
+- Early stop also cuts a bit flip whose state, at a compared checkpoint,
+  differs from the golden's only in registers of the integer (x1 to x31)
+  or floating-point (f0 to f31) register file that the golden never reads
+  again: their index is on none of the file's three read ports at any
+  cycle from that checkpoint to the golden's end (the golden samples the
+  ports every cycle; the last read of each register is in the checkpoint
+  file, after the end record). A register's flops leave its file only
+  through those three muxes, which its index selects, so it reaches
+  nothing for the rest of the run, and no record field holds it. The
+  testbench sets those registers to the golden's values, evaluates both
+  states once and compares them byte for byte (then the testbench state
+  and the hash); if they are equal the run ends as the golden did, and
+  `checkpoint` names them: `"unread": ["x8"]`. Otherwise the run goes on
+  from its own state, unchanged. A register file's index field that a
+  non-register instruction leaves on a port counts as a read, so the check
+  can miss a cut, never make a wrong one. `--diff-names FILE` (a
+  diagnosis) prints on stderr, at each compared checkpoint that differs,
+  which of the named elements and testbench fields differ; `--trace-retire`
+  also prints the read indices (`rd <cycle> <reg>`) and the integer write
+  strobes (`wb <cycle> <reg> <port>`).
 - The targets (`share/c906/targets.json`) are the flip-flops of every
   instance below `c906_top` (4,317, 30,128 bits), named by their instance
   path (`x_cpu_top.x_aq_top_0.x_aq_core.x_aq_rtu_top.x_aq_rtu_retire.retire_vld`),
