@@ -219,7 +219,9 @@ landed (the run ended before `CYCLE`) is `{"target": "memory", "address":
 the model applied to `before` with the mask of `bits`, as for a register:
 any other value is an infrastructure failure.
 
-**Errors.** A line that is not one of the two forms, a size not 1, 2, 4 or
+**Errors.** A line that is not one of the two forms (a line whose first
+field is `memory` and that has not six fields:
+`a memory fault is memory:ADDR:SIZE:BITS:CYCLE:MODEL, got ..`), a size not 1, 2, 4 or
 8, an address not aligned to its size or whose access is not inside the
 RAM, a bit outside the access or named twice: in batch mode an error line
 (`{"protocol": 1, "error": "memory fault 0x20000:4 is outside the RAM 0x0-0x1ffff", "line": ".."}`)
@@ -267,7 +269,12 @@ fetches go through the I-cache: a fault in code acts only when its line is
 next filled from the RAM (a read in `ram_trace`), so a fault in a loop the
 I-cache already holds can be masked where QEMU, which models no cache,
 executes the faulty instruction. PicoRV32 has no cache: every fetch reads
-the RAM.
+the RAM. Measured on `tests/sum_riscv64.elf`: a flip in the loop's
+`c.addw` (`memory:0x80000058:2:2:CYCLE:bitflip`) is an sdc at cycle 1100,
+before the loop's line is filled (cycle 1132 in `ram_trace`), and masked at
+1300 and 1600; a flip of `data[22]` (`memory:0x80000228:4:4:1505:bitflip`),
+after the first read of its line (1499) and before the load of that word,
+is an sdc: the line is read from the RAM again at every load.
 
 ## The target list
 
@@ -314,8 +321,9 @@ neither its register file nor many of its flops, so no state is carried from
 one fault to the next: the line is byte for byte the one the same command
 line with `--fault` prints. The process exits with 0 at the end of stdin.
 
-A line the testbench cannot run (not `TARGET:BIT:CYCLE:MODEL`, an unknown
-target, a bit outside its width) is answered by an error line, and the next
+A line the testbench cannot run (not `TARGET:BIT:CYCLE:MODEL` or a memory
+fault, an unknown target, a bit outside its width, a memory fault outside
+the RAM) is answered by an error line, and the next
 line is read:
 
 ```json

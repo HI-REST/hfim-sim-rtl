@@ -8,11 +8,11 @@
 # (riscv32: PicoRV32, riscv64: openC906; no arch: riscv32), and its board
 # must be that entry's machine.
 name: hfim-sim-rtl
-version: 0.5.0
+version: 0.6.0
 description: >-
   HFIM's RTL testbenches: PicoRV32 (YosysHQ ef203c2, RV32I) and openC906 (T-Head b0c06eb,
   RV64GC) verilated with Verilator 5.030; bit flips and stuck-at faults on the cores'
-  state elements at a clock cycle.
+  state elements and in the testbench's RAM at a clock cycle.
 # A core before 1.21.0 always runs archs.riscv32 and accepts the boards
 # list as a whole, so it would run a riscv64 (openC906) campaign on PicoRV32:
 # the package names 1.21.0, the first core that picks the design by arch.
@@ -34,6 +34,10 @@ read_trace: true
 # (PROTOCOL.md). A core that does not read this key runs every fault from
 # reset.
 checkpoints: true
+# The testbench takes memory faults, memory:ADDR:SIZE:BITS:CYCLE:MODEL (a
+# fault in its RAM), and --sp-min and --ram-trace on the golden (PROTOCOL.md,
+# Memory faults). A core that does not read this key sends none.
+memory_faults: true
 designs: [picorv32, c906]        # the CPU designs this package verilates
 boards: [hfim-rtl-picorv32, hfim-rtl-c906]   # board.yaml board.name this package simulates
 # No sdk: section: the image carries no compiler. A benchmark builds with the
@@ -47,7 +51,7 @@ archs:
     ram_base: "0x0"
     ram_size: "0x20000"
     exit_device: "0x100000"      # the sifive_test word hfim-sdk's fim_exit() writes
-    targets: share/picorv32/targets.json   # under the form's root; "dead": "param" tags (dead.txt)
+    targets: share/picorv32/targets.json   # under the form's root; x1..x31 tagged "arch_reg", "dead": "param" tags (dead.txt)
   riscv64:
     machine: hfim-rtl-c906
     cpu: c906
@@ -59,7 +63,7 @@ archs:
     targets: share/c906/targets.json       # the flip-flops; x1..x31 tagged "arch_reg"
 runtime:
   docker:
-    image: hfim-sim-rtl:0.5.0
+    image: hfim-sim-rtl:0.6.0
     root: /opt/hfim-rtl
     binary:
       riscv32: /opt/hfim-rtl/bin/hfim-rtl-picorv32
