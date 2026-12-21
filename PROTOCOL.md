@@ -3,7 +3,7 @@
 `hfim-rtl-<design>` runs one program from reset with at most one fault and
 prints one JSON object as the last line of its stdout. The package has two
 designs, each a testbench of its own with this contract: `hfim-rtl-picorv32`
-(the manifest's `archs.riscv32`) and `hfim-rtl-c906` (`archs.riscv64`, 0.5.0;
+(the manifest's `archs.riscv32`) and `hfim-rtl-c906` (`archs.riscv64`, 0.4.0;
 [openC906](#openc906)). HFIM runs the one its campaign's `arch` names
 (riscv32 when it names none), and the campaign's board must be that arch's
 `machine`. HFIM reads it with
@@ -231,7 +231,7 @@ memories and devices as the testbench part.
 
 ## openC906
 
-`hfim-rtl-c906` (0.5.0) is the same contract on T-Head's openC906 (commit
+`hfim-rtl-c906` (0.4.0) is the same contract on T-Head's openC906 (commit
 b0c06eb, RV64GC, its default configuration: FPU, 32 KiB I-cache and
 D-cache, Sv39 MMU, PMP), verilated with `designs/c906/c906_top.sv` around it.
 Every option above means the same; what differs:
