@@ -1,0 +1,9 @@
+# State elements of c906_top that are not fault targets. One regular expression
+# per line, matched against the whole name (scripts/exclude.py,
+# scripts/state_elements_hier.py --exclude).
+#
+# The wrapper's own flops, which stand for the SoC around the core: the
+# system counter that feeds the core's timer (pad_cpu_sys_cnt) and the
+# divided APB clock. Neither is a state element of openC906.
+sys_cnt
+sys_apb_clk

@@ -1,7 +1,12 @@
 # Testbench contract, protocol 1
 
 `hfim-rtl-<design>` runs one program from reset with at most one fault and
-prints one JSON object as the last line of its stdout. HFIM reads it with
+prints one JSON object as the last line of its stdout. The package has two
+designs, each a testbench of its own with this contract: `hfim-rtl-picorv32`
+(the manifest's `archs.riscv32`) and `hfim-rtl-c906` (`archs.riscv64`, 0.5.0;
+[openC906](#openc906)). HFIM runs the one its campaign's `arch` names
+(riscv32 when it names none), and the campaign's board must be that arch's
+`machine`. HFIM reads it with
 `fim/core/rtl_protocol.py`. The manifest's `protocol: 1` names this contract.
 With `--batch` (0.3.0, the manifest's `batch: true`) one process runs fault
 after fault and prints one such object per fault (see [Batch mode](#batch-mode)).
@@ -41,6 +46,8 @@ Cycle 0 is the first rising edge with `resetn` high (after 10 reset cycles).
 and `stuck1` force it after every rising edge from `CYCLE` to the end.
 
 ## The memory map (PicoRV32)
+
+The openC906 map is in [openC906](#openc906).
 
 | Address | What |
 |---|---|
@@ -221,3 +228,67 @@ with `--read-trace`, and `--early-stop` without `--checkpoints` are too.
 Nothing in the checkpoint container is PicoRV32's: another design's
 testbench serializes its own model the same way and encodes its own
 memories and devices as the testbench part.
+
+## openC906
+
+`hfim-rtl-c906` (0.5.0) is the same contract on T-Head's openC906 (commit
+b0c06eb, RV64GC, its default configuration: FPU, 32 KiB I-cache and
+D-cache, Sv39 MMU, PMP), verilated with `designs/c906/c906_top.sv` around it.
+Every option above means the same; what differs:
+
+- `--program` is a 64-bit RISC-V ELF (no hex form), every PT_LOAD segment in
+  the RAM; the reset vector (RVBA) is its entry. Cycle 0 is the first rising
+  edge with `rst_b` high, after 16 reset cycles.
+- The testbench is the slave of the core's 128-bit AXI4 port (INCR, WRAP and
+  FIXED bursts, up to four outstanding a channel, answered in order), with
+  the memory map of QEMU virt, so a program linked for the C906 QEMU
+  template runs unchanged:
+
+  | Address | What |
+  |---|---|
+  | `0x80000000` to `0x83ffffff` | RAM, 64 MiB |
+  | `0x100000` | exit device (sifive_test), as PicoRV32's |
+  | `0x10000000` | UART, a 16550 subset: bytes written to THR go to `uart`, LSR reads `0x60` |
+
+  Any other address is answered with DECERR (read or write) and counted in
+  `bus_errors`; the core raises an access fault for it.
+- A run ends as `crash` at the first exception the core takes (the retire
+  unit's `rtu_yy_xx_expt_vld`, brought out by the wrapper): a bare-metal
+  program has no handler. `crash_reason` is `trap: <cause> (mcause <n>)`,
+  with `, first bus error at 0x..` when the bus answered DECERR before it.
+  Interrupts are not exceptions (no interrupt source is wired).
+- The record has these fields more (a core that reads protocol 1 ignores
+  them); `mmio_result` is always null:
+
+  ```json
+  "instret": 59199, "fim_init_instret": 7386, "axi_beats": {"r": 8224, "w": 563},
+  "bus_errors": 0, "uart": "",
+  "fault": {..., "instret": 28608}
+  ```
+
+  `instret` is the instructions the core retired (its retire port),
+  `fim_init_instret` the count with the first instruction of fim_init, and
+  `fault.instret` the count when the fault was written (the instructions
+  retired before the rising edge of its cycle). `--gprs` adds `gprs`
+  (x1 to x31 at the end), and `--trace-retire` prints `retire <cycle>
+  <instret> <pc>` on stderr for every instruction; neither is used by HFIM.
+- `--read-trace` judges no element: `read_trace` is `{"elements": [],
+  "never_read": []}`. The register file has three read ports, forwarding and
+  the FPU's; nothing is pruned as never read on this design.
+- A checkpoint's testbench part holds the AXI slave's queues, the counters
+  above and the UART, and the RAM as the 8-byte words that differ from the
+  program, in address order; the hash is over the model's bytes and that
+  encoding (equal states encode to equal bytes). A checkpoint file of
+  `mmult` (108,325 cycles) is about 20 MB: 64 checkpoints of about 300 KB
+  of model state.
+- The targets (`share/c906/targets.json`) are the flip-flops of every
+  instance below `c906_top` (4,317, 30,128 bits), named by their instance
+  path (`x_cpu_top.x_aq_top_0.x_aq_core.x_aq_rtu_top.x_aq_rtu_retire.retire_vld`),
+  minus the wrapper's own (`designs/c906/exclude.txt`). The integer
+  registers carry `"arch_reg": "x1"` to `"x31"` (`designs/c906/arch_regs.txt`;
+  each is a 64-bit flop bank, `x_aq_idu_id_gpr_gated_reg_<n>.reg_dout`), and
+  317 targets (2,127 bits) are `"dead": "param"` (`designs/c906/dead.txt`,
+  from Yosys, as PicoRV32's). The memories (cache data and tags, BHT, JTLB:
+  585,566 bits more) are no targets unless the package is built with
+  `HFIM_RTL_C906_MEMORIES=1`, which adds them one target per word (332,628
+  targets, a 71 MB list) as `"kind": "memory_word"`.

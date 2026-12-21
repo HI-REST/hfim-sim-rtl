@@ -2,8 +2,14 @@
 # SPDX-License-Identifier: MIT
 """The state elements dead by parameter (designs/picorv32/dead.txt).
 
-    dead.py find <base.json> <final.json> <exclusion file>   -> the body of dead.txt
+    dead.py find [--top M --prefix P] <base.json> <final.json> <exclusion file>
+                                                             -> the body of dead.txt
     dead.py tag <dead.txt> < targets.json                    -> targets.json, tagged
+
+--top names the netlists' top module and --prefix the core's instance path
+in it, with its dot (default: hfim_tb_env and "cpu.", PicoRV32's tb_env.v;
+openC906: c906_top and "", the names below the wrapper as the testbench
+names them).
 
 find: from the two netlists scripts/dead_elements.ys writes, every bit of a
 core variable that is a flip-flop in base.json and is no flip-flop in
@@ -26,10 +32,11 @@ import re
 import sys
 
 PREFIX = "cpu."   # the core's instance in tb_env.v
+TOP = "hfim_tb_env"
 
 
 def flop_bits(path):
-    module = json.load(open(path))["modules"]["hfim_tb_env"]
+    module = json.load(open(path))["modules"][TOP]
     q, mems = set(), set()
     for cell in module["cells"].values():
         kind = cell["type"].upper()
@@ -66,7 +73,8 @@ def find(base, final, exclusions):
     f_nets, f_q, f_mems = flop_bits(final)
     lines = []
     for net in sorted(b_nets):
-        if not net.startswith(PREFIX):
+        # A name Yosys made ($flatten..., $procmux...) is no variable.
+        if not net.startswith(PREFIX) or net.startswith("$"):
             continue
         name = net[len(PREFIX):]
         if any(p.fullmatch(name) for p in patterns):
@@ -78,7 +86,7 @@ def find(base, final, exclusions):
         if dead:
             lines.append(f"{name} {len(bits)} {ranges(dead)}")
     for mem in sorted(b_mems - f_mems):
-        if mem.startswith(PREFIX):
+        if mem.startswith(PREFIX) and not any(p.fullmatch(mem[len(PREFIX):]) for p in patterns):
             lines.append(f"{mem[len(PREFIX):]} memory all")
     print("\n".join(lines))
 
@@ -100,7 +108,9 @@ def tag(dead_txt):
         if width == "memory":
             words = [t for t in targets if t["name"].startswith(name + "[")]
             if not words:
-                problems.append(f"{name} (dead) is no register file of the target list")
+                # A memory the list does not hold (openC906's arrays are
+                # targets only with HFIM_RTL_C906_MEMORIES=1).
+                skipped.append(name)
             for t in words:
                 t["dead"] = "param"
             continue
@@ -126,7 +136,14 @@ def tag(dead_txt):
 
 if __name__ == "__main__":
     if sys.argv[1] == "find":
-        find(*sys.argv[2:5])
+        args = sys.argv[2:]
+        while args and args[0] in ("--top", "--prefix"):
+            if args[0] == "--top":
+                TOP = args[1]
+            else:
+                PREFIX = args[1]
+            args = args[2:]
+        find(*args[:3])
     elif sys.argv[1] == "tag":
         tag(sys.argv[2])
     else:

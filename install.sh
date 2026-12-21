@@ -4,11 +4,11 @@
 #
 # Build the native form into $HFIM_SIM_RTL, without root: Verilator 5.030
 # (the release the image's base carries) from source into
-# $HFIM_SIM_RTL/verilator, then the testbench with it
-# (scripts/build_design.sh, as the image). `hfim sim install --path <this
+# $HFIM_SIM_RTL/verilator, then the testbenches with it (PicoRV32 and
+# openC906, scripts/build_design.sh, as the image). `hfim sim install --path <this
 # checkout>` runs it with HFIM_RUNTIME=native and sets HFIM_SIM_RTL.
 #
-# Needs git, g++, make, autoconf, flex, bison, perl and python3.
+# Needs git, g++, make, autoconf, flex, bison, perl, patch and python3.
 # Usage: HFIM_SIM_RTL=<prefix> ./install.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -18,12 +18,12 @@ VERILATOR_COMMIT=d6ba65ba75de7d854d6cf1ffcd43af82a1b4e9e3
 JOBS="${HFIM_RTL_JOBS:-$(nproc)}"
 
 missing=()
-for tool in git g++ make autoconf flex bison perl python3; do
+for tool in git g++ make autoconf flex bison perl patch python3; do
     command -v "$tool" >/dev/null || missing+=("$tool")
 done
 if [ ${#missing[@]} -gt 0 ]; then
     echo "hfim-sim-rtl native install needs: ${missing[*]}" >&2
-    echo "on Debian or Ubuntu: sudo apt install git g++ make autoconf flex bison perl python3" >&2
+    echo "on Debian or Ubuntu: sudo apt install git g++ make autoconf flex bison perl patch python3" >&2
     exit 3
 fi
 SRC="${VERILATOR_SRC:-$ROOT/build/verilator}"

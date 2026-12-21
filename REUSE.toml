@@ -11,3 +11,9 @@ path = ["designs/picorv32/picorv32.v", "designs/picorv32/COPYING"]
 precedence = "override"
 SPDX-FileCopyrightText = "2015 Claire Xenia Wolf <claire@yosyshq.com>"
 SPDX-License-Identifier = "ISC"
+
+[[annotations]]
+path = "designs/c906/openc906/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2020-2021 T-Head Semiconductor Co., Ltd."
+SPDX-License-Identifier = "Apache-2.0"

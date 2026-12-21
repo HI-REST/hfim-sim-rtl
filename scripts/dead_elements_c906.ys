@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 HI-REST and the HFIM contributors
+# SPDX-License-Identifier: MIT
+#
+# The flip-flops of openC906 that nothing the testbench observes depends on,
+# with the ties of designs/c906/c906_top.sv. scripts/dead_elements.sh runs it
+# after a read_verilog of designs/c906/c906.f (patched) and of c906_top with
+# its hierarchical references tied off. The same passes as dead_elements.ys
+# (PicoRV32): constant folding and the removal of logic without fanout only,
+# bit by bit after techmap; nothing that removes a flip-flop for its value.
+hierarchy -check -top c906_top
+proc
+flatten
+memory_collect
+write_json base.json
+opt_expr -keepdc
+opt_clean
+techmap
+opt_expr -keepdc
+opt_clean
+opt_expr -keepdc
+opt_clean
+write_json final.json
