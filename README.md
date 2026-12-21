@@ -11,7 +11,7 @@ HFIM's [RTL backend](https://github.com/HI-REST/hfim/blob/main/docs/backends/rtl
 | | [openC906](https://github.com/T-Head-Semi/openc906) at `b0c06eb1f8b3bae663bd8b87eac89ff48e68a57f`, default configuration (RV64GC, FPU, 32 KiB I$ and D$, Sv39), `designs/c906/openc906/` (Apache-2.0): `archs.riscv64`, board `hfim-rtl-c906` (0.4.0) |
 | Verilator | 5.030, image `verilator/verilator@sha256:f95cdc070ef5de2f6b0feb913dc4b708a140baa8b582cbc2654f2251938d2a1f` |
 | Forms | docker: image `hfim-sim-rtl:<version>`; native: Verilator built from source and the testbench, under `$HFIM_SIM_RTL` |
-| Testbench contract | protocol 1, [PROTOCOL.md](PROTOCOL.md); `--batch` runs many faults in one process; `--checkpoints` starts a fault from the golden's checkpoints (0.4.0); every fault record says whether the run's state at its end is the golden's, `state_equal_at_end` (0.5.0) |
+| Testbench contract | protocol 1, [PROTOCOL.md](PROTOCOL.md); `--batch` runs many faults in one process; `--checkpoints` starts a fault from the golden's checkpoints (0.4.0); every fault record says whether the run's state at its end is the golden's, `fault.state_equal_at_end` (0.5.0) |
 
 ## Install
 
@@ -176,8 +176,8 @@ which knows nothing of PicoRV32.
 
 ## State at the end
 
-0.5.0: the record of every run with a fault ends with
-`"state_equal_at_end": true|false`, whether the run ended as the golden did
+0.5.0: in the record of every run with a fault, the `fault` object ends
+with `"state_equal_at_end": true|false`, whether the run ended as the golden did
 in the golden's whole state (the model's, as `--savable` serializes it, and
 the testbench's: RAM, devices, counters). A masked fault with `false` left
 something behind (a latent fault); every other field is the one 0.4.1

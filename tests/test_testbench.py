@@ -46,8 +46,7 @@ def golden_end(cmd):
 
 
 def same_end(r, g):
-    return {k: v for k, v in r.items() if k not in ("fault", "max_cycles", "state_equal_at_end",
-                                                    "checkpoint")} == \
+    return {k: v for k, v in r.items() if k not in ("fault", "max_cycles", "checkpoint")} == \
         {k: v for k, v in g.items() if k != "max_cycles"}
 
 
@@ -55,18 +54,18 @@ def same_end(r, g):
 
 @pytest.mark.parametrize("cmd", [PICO, C906], ids=["picorv32", "c906"])
 def test_a_golden_has_no_state_equal_at_end(cmd):
-    assert "state_equal_at_end" not in rec(cmd)
+    assert rec(cmd)["fault"] is None
 
 
 def test_state_equal_at_end_picorv32():
     # a0 flipped: an SDC; s11 (never read, never written): masked, its flop
     # differs to the end; a fault after the end: never applied, the golden.
     sdc = rec(PICO, "--fault", "cpuregs[10]:4:300:bitflip")
-    assert (sdc["mmio_result"], sdc["state_equal_at_end"]) == ("0x8b", False)
+    assert (sdc["mmio_result"], sdc["fault"]["state_equal_at_end"]) == ("0x8b", False)
     latent = rec(PICO, "--fault", "cpuregs[27]:4:300:bitflip")
-    assert (latent["mmio_result"], latent["state_equal_at_end"]) == ("0x9b", False)
+    assert (latent["mmio_result"], latent["fault"]["state_equal_at_end"]) == ("0x9b", False)
     late = rec(PICO, "--fault", "cpuregs[27]:4:5000:bitflip")
-    assert (late["fault"]["applied"], late["state_equal_at_end"]) == (False, True)
+    assert (late["fault"]["applied"], late["fault"]["state_equal_at_end"]) == (False, True)
 
 
 def test_state_equal_at_end_is_the_same_in_every_mode(tmp_path):
@@ -88,7 +87,7 @@ def test_state_equal_at_end_is_the_same_in_every_mode(tmp_path):
         assert got == alone
     # decoded_imm is cut at a checkpoint: true by construction.
     cut = rec(PICO, "--fault", "decoded_imm:7:300:bitflip", "--checkpoints", str(ck), "--early-stop", "16")
-    assert cut["checkpoint"]["cut"] is not None and cut["state_equal_at_end"] is True
+    assert cut["checkpoint"]["cut"] is not None and cut["fault"]["state_equal_at_end"] is True
 
 
 def test_an_unread_cut_reports_what_the_run_to_the_end_does(tmp_path):
@@ -108,7 +107,7 @@ def test_an_unread_cut_reports_what_the_run_to_the_end_does(tmp_path):
     strip = lambda s: re.sub(r', "checkpoint": \{[^}]*\}', "", s)  # noqa: E731
     assert [strip(s) for s in cut] == [strip(s) for s in full]
     unread = [json.loads(s) for s in cut if '"unread"' in s]
-    assert unread and {r["state_equal_at_end"] for r in unread} == {True, False}
+    assert unread and {r["fault"]["state_equal_at_end"] for r in unread} == {True, False}
 
 
 # -- the openC906 read trace -------------------------------------------------
@@ -164,6 +163,6 @@ def test_c906_a_flipped_register_is_what_the_next_cycle_reads():
     cycle; a flip at 1188 is read by nothing and overwritten at 1191; one at
     1173 is overwritten at 1174."""
     out = {c: rec(C906, "--fault", f"{GPR.format(13)}:4:{c}:bitflip") for c in (1173, 1174, 1187, 1188, 1190)}
-    res = {c: (r["observed"]["0x80000250"], r["state_equal_at_end"]) for c, r in out.items()}
+    res = {c: (r["observed"]["0x80000250"], r["fault"]["state_equal_at_end"]) for c, r in out.items()}
     assert res == {1173: ("9b000000", True), 1174: ("ab000000", False), 1187: ("ab000000", False),
                    1188: ("9b000000", True), 1190: ("9b000000", True)}

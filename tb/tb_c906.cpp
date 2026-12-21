@@ -759,11 +759,12 @@ static std::string record(const Run& run, const End& end, const Bench& b, const 
         if (fault.applied)
             o += ", \"before\": " + json_str(words_hex(fault.before)) + ", \"after\": " + json_str(words_hex(fault.after)) +
                  ", \"reapplied\": " + std::to_string(fault.reapplied) + ", \"instret\": " + std::to_string(fault.instret);
-        o += "}";
+        // 0.5.0, last: whether the run's whole state at its end is the
+        // golden's at the golden's end (PROTOCOL.md, State at the end).
+        o += std::string(", \"state_equal_at_end\": ") + (equal ? "true" : "false") + "}";
     }
     if (run.read_trace) o += ", \"read_trace\": " + trace_json(read);
     if (!checkpoint.empty()) o += ", \"checkpoint\": " + checkpoint;
-    if (equal >= 0) o += std::string(", \"state_equal_at_end\": ") + (equal ? "true" : "false");
     o += "}";
     return o;
 }

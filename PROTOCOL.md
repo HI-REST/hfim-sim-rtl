@@ -13,7 +13,7 @@ after fault and prints one such object per fault (see [Batch mode](#batch-mode))
 With checkpoints (0.4.0, the manifest's `checkpoints: true`) a fault run
 starts from the golden's state at a cycle before the fault, and a bit flip
 can stop early (see [Checkpoints](#checkpoints)). 0.5.0 adds
-`state_equal_at_end` to every fault run's record (see
+`fault.state_equal_at_end` to every fault run's record (see
 [State at the end](#state-at-the-end)) and the openC906 read trace.
 
 ## Command line
@@ -78,7 +78,7 @@ Any other access is a bus error: the run ends as `crash`.
 | `fault.applied` | false when the run ended before `CYCLE` |
 | `fault.before`, `fault.after` | the target read before the write and after it, at the first application |
 | `fault.reapplied` | stuck-at: the later edges where the bit had to be forced again |
-| `state_equal_at_end` | a fault run (0.5.0): whether its state at its end is the golden's at the golden's end ([State at the end](#state-at-the-end)); absent without `--fault` |
+| `fault.state_equal_at_end` | 0.5.0, the fault's last key: whether the run's state at its end is the golden's at the golden's end ([State at the end](#state-at-the-end)); `fault` is null without a fault |
 
 `read_trace` (only with `--read-trace`; a core that does not ask never sees
 it, and one that reads protocol 1 ignores a field it does not know):
@@ -103,13 +103,19 @@ counted reads are not used).
 
 ## State at the end
 
-0.5.0. Every record of a run with a fault (`--fault`, or a line in batch
-mode) ends with one more field, absent from a run without a fault (the
-golden); a core that reads protocol 1 ignores it:
+0.5.0. In every record of a run with a fault (`--fault`, or a line in
+batch mode) the `fault` object ends with one more key; a run without a
+fault (the golden) has `"fault": null`, so it has none. A core that reads
+protocol 1 ignores it, and the record outside `fault` is unchanged (a
+fault-free comparison of the record with the golden's, `fault` set aside,
+still holds):
 
 ```json
-"state_equal_at_end": false
+"fault": {..., "reapplied": 0, "state_equal_at_end": false}
 ```
+
+(openC906: after `fault.instret`; a fault that never landed:
+`{..., "applied": false, "state_equal_at_end": true}`.)
 
 It is `true` when the run ended as the golden did (the same `status`,
 `crash_reason`, `exit_code` and `cycles`) and its whole state then is the
