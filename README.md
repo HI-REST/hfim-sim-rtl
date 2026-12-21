@@ -11,7 +11,7 @@ HFIM's [RTL backend](https://github.com/HI-REST/hfim/blob/main/docs/backends/rtl
 | | [openC906](https://github.com/T-Head-Semi/openc906) at `b0c06eb1f8b3bae663bd8b87eac89ff48e68a57f`, default configuration (RV64GC, FPU, 32 KiB I$ and D$, Sv39), `designs/c906/openc906/` (Apache-2.0): `archs.riscv64`, board `hfim-rtl-c906` (0.4.0) |
 | Verilator | 5.030, image `verilator/verilator@sha256:f95cdc070ef5de2f6b0feb913dc4b708a140baa8b582cbc2654f2251938d2a1f` |
 | Forms | docker: image `hfim-sim-rtl:<version>`; native: Verilator built from source and the testbench, under `$HFIM_SIM_RTL` |
-| Testbench contract | protocol 1, [PROTOCOL.md](PROTOCOL.md); `--batch` runs many faults in one process; `--checkpoints` starts a fault from the golden's checkpoints (0.4.0) |
+| Testbench contract | protocol 1, [PROTOCOL.md](PROTOCOL.md); `--batch` runs many faults in one process; `--checkpoints` starts a fault from the golden's checkpoints (0.4.0); every fault record says whether the run's state at its end is the golden's, `state_equal_at_end` (0.5.0) |
 
 ## Install
 
@@ -96,9 +96,9 @@ register file is dead only as a whole (its memory cell gone); `cpuregs[0]` is
 excluded in `exclude.txt`.
 
 Which targets a given program never reads (register-file words, the cycle
-and instruction counters) depends on the program: the testbench reports them
-on the golden run with `--read-trace` (PROTOCOL.md) and HFIM records them
-with the campaign.
+and instruction counters; on openC906 the registers x1 to x31 and f0 to f31,
+0.5.0) depends on the program: the testbench reports them on the golden run
+with `--read-trace` (PROTOCOL.md) and HFIM records them with the campaign.
 
 ## openC906
 
@@ -133,9 +133,9 @@ From the directory that holds this checkout (the image is built), the standalone
 of `tests/` sums 32 words and writes the result to the testbench's MMIO word:
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.4.1 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.5.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --program /p/sum.hex
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.4.1 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.5.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --program /p/sum.hex --max-cycles 7410 --fault 'cpuregs[10]:4:300:bitflip'
 ```
 
@@ -149,7 +149,7 @@ PROTOCOL.md). HFIM runs one such process per worker:
 
 ```sh
 printf 'cpuregs[10]:4:300:bitflip\nreg_next_pc:31:300:bitflip\n' | \
-    docker run -i --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.4.1 \
+    docker run -i --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.5.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --batch --program /p/sum.hex --max-cycles 7410
 ```
 
@@ -164,7 +164,7 @@ state is the golden's again at one of the next `M` checkpoints stops there
 with the golden's end, the record the run to the end prints (PROTOCOL.md):
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.4.1 sh -c '
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.5.0 sh -c '
     b=/opt/hfim-rtl/bin/hfim-rtl-picorv32
     $b --program /p/sum.hex --checkpoints-out /tmp/ck > /dev/null
     $b --program /p/sum.hex --max-cycles 7410 --fault "decoded_imm:7:300:bitflip" \
@@ -173,6 +173,18 @@ docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-
 
 The container format and the memory serializers are in `tb/checkpoint.h`,
 which knows nothing of PicoRV32.
+
+## State at the end
+
+0.5.0: the record of every run with a fault ends with
+`"state_equal_at_end": true|false`, whether the run ended as the golden did
+in the golden's whole state (the model's, as `--savable` serializes it, and
+the testbench's: RAM, devices, counters). A masked fault with `false` left
+something behind (a latent fault); every other field is the one 0.4.1
+prints. Without `--checkpoints` the testbench runs the fault-free program
+once per process to have the golden's end (once per `--fault` run, once per
+batch); with them it reads it from the checkpoint file. PROTOCOL.md, State
+at the end, has the definition and the early-stop cases.
 
 ## Layout
 
@@ -185,4 +197,4 @@ which knows nothing of PicoRV32.
 | `designs/c906/` | openC906 (vendored), its file list, the wrapper `c906_top.sv`, the patch, the exclusions, the dead targets and the GPR names (`arch_regs.txt`) |
 | `tb/tb_picorv32.cpp`, `tb/tb_c906.cpp`, `tb/checkpoint.h` | the testbenches, and their checkpoints |
 | `scripts/` | the build both forms share, the target enumeration and the dead-target generation (`dead_elements.sh`) |
-| `tests/` | a standalone program for a quick check |
+| `tests/` | a standalone program for a quick check, `sum_riscv64.elf` (HFIM's `sum` for openC906) and `test_testbench.py`, the testbenches' own checks (`HFIM_SIM_RTL=<prefix> python3 -m pytest tests`) |
