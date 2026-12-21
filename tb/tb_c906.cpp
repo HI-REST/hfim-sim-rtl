@@ -64,6 +64,19 @@ static const size_t AXI_DEPTH = 4;
 static const char* SCOPE = "TOP.c906_top.";
 static const char* GPR_FMT =
     "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_idu_top.x_aq_idu_id_gpr.x_aq_idu_id_gpr_gated_reg_%d.reg_dout";
+// The two register files, each 32 gated 64-bit flop banks read only through
+// three read-port muxes selected by a 5-bit index (public, read only, through
+// the build's .vlt): the integer one (aq_idu_id_gpr, x1..x31, written by
+// wb0 and wb1) and the floating-point one (aq_vidu_vid_gpr_fp, f0..f31).
+// Register r of file k is entry 32k + r of a golden's last reads.
+static const char* GPR_PORT = "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_idu_top.x_aq_idu_id_gpr.";
+static const char* FPR_PORT = "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_vidu_top.x_aq_vidu_vid_gpr_fp.";
+static const char* FPR_FMT =
+    "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_vidu_top.x_aq_vidu_vid_gpr_fp.x_aq_vidu_vid_gpr_reg_fp_%d.reg_dout";
+static const char* GPR_SRC[3] = {"dp_gpr_src0_reg", "dp_gpr_src1_reg", "dp_gpr_src2_reg"};
+static const char* FPR_SRC[3] = {"dp_gpr_fp_src0_reg", "dp_gpr_fp_src1_reg", "dp_gpr_fp_src2_reg"};
+static const char* GPR_WB[2] = {"dp_gpr_wb0_vld", "dp_gpr_wb1_vld"};
+static const int REGS = 64;
 using hfim_ckpt::hash_bytes;
 
 static void usage_error(const std::string& msg) {
@@ -522,13 +535,17 @@ static uint64_t state_hash(const std::vector<uint8_t>& model, const std::vector<
     return hash_bytes(bench.data(), bench.size(), hash_bytes(model.data(), model.size()));
 }
 
-static std::vector<uint8_t> end_bytes(const End& e, const std::vector<uint8_t>& bench) {
+// The end of a run, and (a golden) the last cycle each integer register's
+// index stood on a read port of the register file (-1: never).
+static std::vector<uint8_t> end_bytes(const End& e, const std::vector<uint8_t>& bench,
+                                      const std::vector<int64_t>& last_read) {
     hfim_ckpt::Writer w;
     w.str(e.status);
     w.str(e.crash_reason);
     w.put((int64_t)e.exit_code);
     w.put((int64_t)e.cycle);
     w.blob(bench);
+    for (int64_t v : last_read) w.put(v);
     return w.b;
 }
 
@@ -560,6 +577,10 @@ struct Run {
     std::vector<Observe> observe;
     bool read_trace = false;
     bool gprs = false, trace_retire = false;
+    // --diff-names FILE (a diagnosis, not used by HFIM): at each compared
+    // checkpoint whose state differs, print on stderr which of the named
+    // elements differ from the golden's, and which testbench fields.
+    std::string diff_names;
     std::string checkpoints_out;
     size_t checkpoint_count = 64;
     bool checkpoints = false;
@@ -567,6 +588,9 @@ struct Run {
     long long early_stop = 0;
     End ck_end;  // how the golden ended, and its testbench state then
     std::vector<uint8_t> ck_end_bench;
+    // The golden's last read cycle of each integer register (its index on
+    // a read port of the register file), from the checkpoint file.
+    std::vector<int64_t> last_read = std::vector<int64_t>(REGS, -1);
 };
 
 static void load_checkpoints(Run& run, const std::string& path) {
@@ -582,6 +606,8 @@ static void load_checkpoints(Run& run, const std::string& path) {
     run.ck_end.exit_code = r.get<int64_t>();
     run.ck_end.cycle = r.get<int64_t>();
     run.ck_end_bench = r.blob();
+    for (int i = 0; i < REGS; i++) run.last_read[i] = r.get<int64_t>();
+    if (r.pos != run.ck.end.size()) throw hfim_ckpt::BadCheckpoints("bytes after the golden's end");
     bench_from(run.ck_end_bench, run.ram, false);
     for (const hfim_ckpt::Checkpoint& c : run.ck.cps) bench_from(c.bench, run.ram, false);  // every one readable
     run.checkpoints = true;
@@ -709,6 +735,32 @@ static std::string gprs_json(std::vector<Element>& gpr) {
     return o + "}";
 }
 
+// --diff-names: why a compared state is not the golden's.
+static void diag_diff(Vc906_top* top, const std::vector<uint8_t>& cur, const hfim_ckpt::Checkpoint& g,
+                      std::vector<Element>& els, long long cycle, const Bench& b, const Run& run) {
+    std::vector<std::vector<uint32_t>> mine;
+    for (Element& e : els) mine.push_back(read_words(e));
+    hfim_ckpt::restore_model(*top, g.model);
+    std::string names;
+    int n = 0;
+    for (size_t i = 0; i < els.size(); i++)
+        if (read_words(els[i]) != mine[i]) {
+            if (n++ < 12) names += " " + els[i].name;
+        }
+    hfim_ckpt::restore_model(*top, cur);
+    size_t bytes = 0;
+    for (size_t i = 0; i < cur.size() && i < g.model.size(); i++) bytes += cur[i] != g.model[i];
+    Bench gb = bench_from(g.bench, run.ram);
+    std::string bf;
+    if (gb.instret != b.instret) bf += " instret";
+    if (gb.reads != b.reads || gb.writes != b.writes) bf += " axi_beats";
+    if (gb.fim_init_cycle != b.fim_init_cycle) bf += " fim_init";
+    if (gb.uart != b.uart || gb.bus_errors != b.bus_errors) bf += " uart/bus_errors";
+    if (gb.rq.size() != b.rq.size() || gb.wq.size() != b.wq.size() || gb.bq.size() != b.bq.size()) bf += " axi_queues";
+    if (gb.ram != b.ram) bf += " ram";
+    fprintf(stderr, "diff %lld model_bytes %zu elements %d%s | bench%s\n", cycle, bytes, n, names.c_str(), bf.c_str());
+}
+
 // One run on `m`, with the fault resolved on it; its JSON record. From
 // reset, or with --checkpoints from the golden's last checkpoint at or
 // before the fault's cycle (until then the run is the golden).
@@ -729,6 +781,31 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
     long long restored = -1, compared = 0, cut = -1, compare_left = 0;
     std::vector<uint8_t> model, bench;
     hfim_ckpt::MemSave saver;
+    // The register file's ports, sampled every cycle by a golden that
+    // records (its last read of each register) and by --trace-retire.
+    std::vector<int64_t> last_read(REGS, -1);
+    std::vector<Element> ports;  // int src 0-2, fp src 0-2, wb0, wb1
+    const bool sample = recording || run.trace_retire;
+    if (sample) {
+        for (const char* n : GPR_SRC) ports.push_back(Element{std::string(GPR_PORT) + n});
+        for (const char* n : FPR_SRC) ports.push_back(Element{std::string(FPR_PORT) + n});
+        for (const char* n : GPR_WB) ports.push_back(Element{std::string(GPR_PORT) + n});
+        for (Element& e : ports)
+            if (!resolve(e)) usage_error("no register-file port " + e.name + " (a build without its .vlt rule)");
+    }
+    // A bit flip compared with the golden: the integer registers, to set
+    // the ones the golden never reads again to the golden's value.
+    std::vector<Element> gpr;
+    std::string unread;
+    if (run.checkpoints && fault.on && fault.model == BITFLIP && run.early_stop > 0) {
+        gpr.resize(REGS);
+        for (int r = 1; r < REGS; r++) {
+            char nb[256];
+            snprintf(nb, sizeof nb, r < 32 ? GPR_FMT : FPR_FMT, r % 32);
+            gpr[r].name = nb;
+            if (!resolve(gpr[r])) usage_error(std::string("no state element ") + nb);
+        }
+    }
     if (run.checkpoints && fault.on) {
         const hfim_ckpt::Checkpoint* c = run.ck.at_or_before(fault.cycle);
         if (c && c->cycle < max_cycles) {
@@ -770,6 +847,61 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
                         cut = cycle;
                         break;
                     }
+                } else if (!gpr.empty()) {
+                    // A register whose index the golden never puts on a read
+                    // port again (last_read < this cycle) reaches nothing:
+                    // aq_idu_id_gpr's reg_dout of x<n> leaves the module only
+                    // through the three read-port muxes, selected by that
+                    // index, and is otherwise only rewritten. If the state
+                    // differs in such registers alone, the run is the
+                    // golden's from here on (the faulty run reads what the
+                    // golden reads, by induction) and no record field holds
+                    // them: equal once they are set to the golden's values.
+                    // Both states are evaluated once (no clock edge: the
+                    // flip-flops stay, the combinational values follow).
+                    std::vector<int> cand;
+                    for (int r = 1; r < REGS; r++)
+                        if (run.last_read[r] < cycle) cand.push_back(r);
+                    if (!cand.empty()) {
+                        std::vector<std::vector<uint32_t>> gold;
+                        std::vector<uint8_t> g2, f2;
+                        hfim_ckpt::restore_model(*top, g->model);
+                        for (int r : cand) gold.push_back(read_words(gpr[r]));
+                        top->eval();
+                        saver.save(*top, g2);
+                        hfim_ckpt::restore_model(*top, model);
+                        std::string differ;
+                        for (size_t i = 0; i < cand.size(); i++)
+                            if (read_words(gpr[cand[i]]) != gold[i]) {
+                                differ += std::string(differ.empty() ? "" : ", ") + "\"" +
+                                          (cand[i] < 32 ? "x" : "f") + std::to_string(cand[i] % 32) + "\"";
+                                write_words(gpr[cand[i]], gold[i]);
+                            }
+                        top->eval();
+                        saver.save(*top, f2);
+                        hfim_ckpt::restore_model(*top, model);  // the run goes on from its own state
+                        if (!differ.empty() && f2 == g2) {
+                            bench = bench_bytes(b, run.ram);
+                            if (bench == g->bench && state_hash(g->model, bench) == g->hash) {
+                                cut = cycle;
+                                unread = differ;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!run.diff_names.empty()) {
+                    static std::vector<Element> els;
+                    if (els.empty()) {
+                        std::ifstream f(run.diff_names);
+                        std::string nm;
+                        while (std::getline(f, nm)) {
+                            Element e;
+                            e.name = nm;
+                            if (!nm.empty() && resolve(e)) els.push_back(e);
+                        }
+                    }
+                    diag_diff(top, model, *g, els, cycle, b, run);
                 }
             }
         }
@@ -777,6 +909,22 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
         top->rst_b = cycle >= 0;
         top->clk = 0;
         top->eval();
+        if (sample) {
+            // What the read-port muxes and the write strobes hold before
+            // this rising edge (the values the edge captures).
+            for (int i = 0; i < 6; i++) {
+                unsigned idx = read_words(ports[i])[0] & 31;
+                if (i >= 3) last_read[32 + idx] = cycle;  // f0 is a register
+                else if (idx) last_read[idx] = cycle;
+                if (run.trace_retire && i < 3 && idx) fprintf(stderr, "rd %lld %u\n", cycle, idx);
+            }
+            if (run.trace_retire && top->rst_b)
+                for (int i = 0; i < 2; i++) {
+                    uint32_t v = read_words(ports[6 + i])[0];
+                    for (int r = 1; r < 32; r++)
+                        if (v & (1u << r)) fprintf(stderr, "wb %lld %d %d\n", cycle, r, i);
+                }
+        }
 
         // The handshakes this rising edge completes: the core's outputs as
         // they stand before the edge, against what the slave drives.
@@ -889,14 +1037,14 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
     if (recording) {
         rec.file.build = hfim_ckpt::build_id();
         rec.file.key = run_key(run.ram, run.entry, run.init_addr, run.observe);
-        rec.file.end = end_bytes(end, bench_bytes(b, run.ram));
+        rec.file.end = end_bytes(end, bench_bytes(b, run.ram), last_read);
         hfim_ckpt::write_output(run.checkpoints_out, rec.file.bytes());
     }
     std::string ck;
     if (run.checkpoints && fault.on) {
         auto num = [](long long v) { return v < 0 ? std::string("null") : std::to_string(v); };
         ck = "{\"restored\": " + num(restored) + ", \"compared\": " + std::to_string(compared) +
-             ", \"cut\": " + num(cut) + "}";
+             ", \"cut\": " + num(cut) + (unread.empty() ? "" : ", \"unread\": [" + unread + "]") + "}";
     }
     std::string gprs;
     if (run.gprs) {
@@ -910,6 +1058,9 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
         gprs = gprs_json(gpr);
         for (int r = 1; r < 32; r++) vpi_release_handle(gpr[r].h);
     }
+    for (Element& e : ports) vpi_release_handle(e.h);
+    for (size_t r = 1; r < gpr.size(); r++)
+        if (gpr[r].h) vpi_release_handle(gpr[r].h);
     return record(run, end, b, fault, gprs, ck);
 }
 
@@ -994,6 +1145,7 @@ int main(int argc, char** argv) {
             if (run.early_stop < 0) usage_error("--early-stop must be 0 or more");
         } else if (a == "--gprs") run.gprs = true;
         else if (a == "--trace-retire") run.trace_retire = true;
+        else if (a == "--diff-names") run.diff_names = next();
         else if (a == "--list-targets") {
             list = true;
             names_file = next();
@@ -1004,6 +1156,8 @@ int main(int argc, char** argv) {
     if (!checkpoints.empty() && run.read_trace)
         usage_error("--checkpoints starts a run from a checkpoint: no --read-trace");
     if (run.early_stop && checkpoints.empty()) usage_error("--early-stop compares with --checkpoints");
+    if (run.gprs && !checkpoints.empty())
+        usage_error("--gprs reads the registers at the end: no --checkpoints (a cut run never gets there)");
 
     if (batch_mode) {
         if (list || fault.on) usage_error("--batch reads its faults from stdin: no --fault or --list-targets");

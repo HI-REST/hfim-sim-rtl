@@ -84,6 +84,15 @@ python3 "$ROOT/scripts/state_elements_hier.py" "${mem[@]}" --exclude exclude.txt
 python3 "$ROOT/scripts/state_elements_hier.py" --vlt "${mem[@]}" --exclude exclude.txt "$W/ast.json" c906_top \
     > "$W/targets.vlt"
 rm -f "$W/ast.json"
+# The register files' read indices and write strobes, read (not written) by
+# the testbench: the golden's last read of each register (checkpoints) and
+# --trace-retire.
+for v in dp_gpr_src0_reg dp_gpr_src1_reg dp_gpr_src2_reg dp_gpr_wb0_vld dp_gpr_wb1_vld; do
+    echo "public_flat_rd -module \"aq_idu_id_gpr\" -var \"$v\""
+done >> "$W/targets.vlt"
+for v in dp_gpr_fp_src0_reg dp_gpr_fp_src1_reg dp_gpr_fp_src2_reg; do
+    echo "public_flat_rd -module \"aq_vidu_vid_gpr_fp\" -var \"$v\""
+done >> "$W/targets.vlt"
 # shellcheck disable=SC2086
 "$VERILATOR" --cc --exe --build -j "$JOBS" -O3 --vpi --savable --x-assign fast --x-initial fast \
     -MAKEFLAGS OPT_FAST=-O2 $warn --top-module c906_top -Mdir "$W/obj" \
