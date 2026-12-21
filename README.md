@@ -7,10 +7,11 @@ HFIM's [RTL backend](https://github.com/HI-REST/hfim/blob/main/docs/backends/rtl
 
 | | |
 |---|---|
-| Design | [PicoRV32](https://github.com/YosysHQ/picorv32) at `ef203c2b0a3fb793280f5114941416c425c5b461`, default parameters (RV32I), `designs/picorv32/picorv32.v` (ISC) |
+| Designs | [PicoRV32](https://github.com/YosysHQ/picorv32) at `ef203c2b0a3fb793280f5114941416c425c5b461`, default parameters (RV32I), `designs/picorv32/picorv32.v` (ISC): `archs.riscv32`, board `hfim-rtl-picorv32` |
+| | [openC906](https://github.com/T-Head-Semi/openc906) at `b0c06eb1f8b3bae663bd8b87eac89ff48e68a57f`, default configuration (RV64GC, FPU, 32 KiB I$ and D$, Sv39), `designs/c906/openc906/` (Apache-2.0): `archs.riscv64`, board `hfim-rtl-c906` (0.4.0) |
 | Verilator | 5.030, image `verilator/verilator@sha256:f95cdc070ef5de2f6b0feb913dc4b708a140baa8b582cbc2654f2251938d2a1f` |
 | Forms | docker: image `hfim-sim-rtl:<version>`; native: Verilator built from source and the testbench, under `$HFIM_SIM_RTL` |
-| Testbench contract | protocol 1, [PROTOCOL.md](PROTOCOL.md); `--batch` runs many faults in one process |
+| Testbench contract | protocol 1, [PROTOCOL.md](PROTOCOL.md); `--batch` runs many faults in one process; `--checkpoints` starts a fault from the golden's checkpoints (0.4.0) |
 
 ## Install
 
@@ -20,14 +21,16 @@ From the directory that holds this checkout:
 hfim sim install rtl --path hfim-sim-rtl
 ```
 
-It runs `build.sh` (a `docker build`, about one minute) and registers the
-manifest. To build the image alone, run `./build.sh` here.
+It runs `build.sh` (a `docker build`, about two minutes on 8 cores: most of
+it is openC906) and registers the manifest. To build the image alone, run
+`./build.sh` here.
 
 With `HFIM_RUNTIME=native` (a Server account sets it) the same command builds
 the native form instead: `install.sh` clones Verilator 5.030 (the release in
-the image), builds it into `<prefix>/verilator` and the testbench with it,
-about one minute on many cores. It needs no root, only git, g++, make,
-autoconf, flex, bison, perl and python3. `hfim` chooses the prefix
+the image), builds it into `<prefix>/verilator` and the testbenches with it: 103 s
+with 8 jobs once Verilator is built (PicoRV32 16 s, openC906 85 s), plus
+Verilator itself. It needs no root, only git, g++, make, autoconf, flex,
+bison, perl, patch and python3. `hfim` chooses the prefix
 (`$HFIM_HOME/sim/hfim-sim-rtl/<version>`, or the server's simulator root) and
 writes it into the registered manifest. By hand:
 
@@ -44,6 +47,8 @@ The native form has the same files under its prefix instead of `/opt/hfim-rtl`.
 
 - `/opt/hfim-rtl/bin/hfim-rtl-picorv32`: the testbench (`tb/tb_picorv32.cpp`) linked with the verilated core.
 - `/opt/hfim-rtl/share/picorv32/targets.json`: the fault targets, and `SHA256SUMS` with its hash and the design's.
+- `/opt/hfim-rtl/bin/hfim-rtl-c906`: the openC906 testbench (`tb/tb_c906.cpp`).
+- `/opt/hfim-rtl/share/c906/targets.json`: its targets, and `SHA256SUMS`, the file list, the patch and openC906's licence.
 
 The targets are the variables the design assigns with a non-blocking assignment, from
 Verilator's own AST (`scripts/state_elements.py`), minus the simulation-only registers in
@@ -95,15 +100,42 @@ and instruction counters) depends on the program: the testbench reports them
 on the golden run with `--read-trace` (PROTOCOL.md) and HFIM records them
 with the campaign.
 
+## openC906
+
+`designs/c906/openc906/` holds the 247 RTL files of openC906 that upstream's
+`C906_asic_rtl.fl` lists, unmodified (`designs/c906/openc906.sha256`, checked
+before every build; `scripts/openc906_check.sh` compares them with a clone of
+the pinned commit). They are vendored, not fetched, for both forms: 6.3 MB
+against the 68 MB upstream repository, the image builds with no network
+(like PicoRV32), the native form needs no extra download, and a release
+clone (`hfim sim install`, a tag clone without submodules) has them. The
+one patch Verilator needs (`designs/c906/patches/`) is applied to a scratch
+copy; `NOTICE.md` says what it changes.
+
+`designs/c906/c906_top.sv` ties the core as openC906's own `smart_run` does
+(debug ports idle, no interrupt source) and brings out the AXI port, the
+retire port and the exception strobe; the testbench is the AXI slave, with
+the QEMU virt map (PROTOCOL.md, openC906). Only the state elements are
+public (a generated `.vlt`, not `--public-flat-rw`), which is 4x faster
+(G0: 8 s instead of 34 s for the `mmult` golden). The targets are the
+flip-flops; the cache, BHT and JTLB arrays (585,566 of the core's 615,694
+state bits) become targets only with `HFIM_RTL_C906_MEMORIES=1` at build
+time: measured, they cost no speed (the `mmult` golden 6.0 s against 6.2 s),
+but they would be 95% of the draw while their faults need a word-level
+model HFIM does not have yet (which line is valid; the D-cache is off in the
+template), and the list would be 71 MB instead of 0.6 MB, read at every
+campaign setup. `scripts/dead_elements.sh c906`
+finds the dead targets with Yosys (about one minute), as for PicoRV32.
+
 ## Try the testbench
 
 From the directory that holds this checkout (the image is built), the standalone program
 of `tests/` sums 32 words and writes the result to the testbench's MMIO word:
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.3.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.4.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --program /p/sum.hex
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.3.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.4.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --program /p/sum.hex --max-cycles 7410 --fault 'cpuregs[10]:4:300:bitflip'
 ```
 
@@ -117,9 +149,30 @@ PROTOCOL.md). HFIM runs one such process per worker:
 
 ```sh
 printf 'cpuregs[10]:4:300:bitflip\nreg_next_pc:31:300:bitflip\n' | \
-    docker run -i --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.3.0 \
+    docker run -i --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.4.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --batch --program /p/sum.hex --max-cycles 7410
 ```
+
+## Checkpoints
+
+The core is verilated with `--savable`, so the testbench can save and
+restore the model's whole state. A golden run with `--checkpoints-out`
+keeps up to 64 checkpoints (the model's state, the RAM and the testbench's
+own fields, and their hash); a fault run with `--checkpoints` starts from
+the last one before its cycle, and with `--early-stop M` a bit flip whose
+state is the golden's again at one of the next `M` checkpoints stops there
+with the golden's end, the record the run to the end prints (PROTOCOL.md):
+
+```sh
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.4.0 sh -c '
+    b=/opt/hfim-rtl/bin/hfim-rtl-picorv32
+    $b --program /p/sum.hex --checkpoints-out /tmp/ck > /dev/null
+    $b --program /p/sum.hex --max-cycles 7410 --fault "decoded_imm:7:300:bitflip" \
+       --checkpoints /tmp/ck --early-stop 16'
+```
+
+The container format and the memory serializers are in `tb/checkpoint.h`,
+which knows nothing of PicoRV32.
 
 ## Layout
 
@@ -129,6 +182,7 @@ printf 'cpuregs[10]:4:300:bitflip\nreg_next_pc:31:300:bitflip\n' | \
 | `Dockerfile`, `build.sh` | the image |
 | `install.sh` | the native form |
 | `designs/picorv32/` | the design, its licence, the target exclusions, the dead targets (`dead.txt`) and the testbench's view of the core for Yosys (`tb_env.v`) |
-| `tb/tb_picorv32.cpp` | the testbench |
+| `designs/c906/` | openC906 (vendored), its file list, the wrapper `c906_top.sv`, the patch, the exclusions, the dead targets and the GPR names (`arch_regs.txt`) |
+| `tb/tb_picorv32.cpp`, `tb/tb_c906.cpp`, `tb/checkpoint.h` | the testbenches, and their checkpoints |
 | `scripts/` | the build both forms share, the target enumeration and the dead-target generation (`dead_elements.sh`) |
 | `tests/` | a standalone program for a quick check |

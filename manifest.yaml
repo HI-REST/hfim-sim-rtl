@@ -3,12 +3,17 @@
 # HFIM's RTL backend: a Verilog CPU design verilated with Verilator, driven
 # by HFIM's testbench, which injects one fault into a state element of the
 # design (a flip-flop or a register-file word) at a clock cycle.
+#
+# Two designs, one per arch: a campaign's `arch` picks the archs entry
+# (riscv32: PicoRV32, riscv64: openC906; no arch: riscv32), and its board
+# must be that entry's machine.
 name: hfim-sim-rtl
-version: 0.3.0
+version: 0.4.0
 description: >-
-  HFIM's RTL testbench: PicoRV32 (YosysHQ ef203c2, RV32I) verilated with Verilator 5.030;
-  bit flips and stuck-at faults on the core's state elements at a clock cycle.
-core: ">=1.19.3,<2"           # 1.19.3 runs it one process per fault; 1.20.0 reads batch: and read_trace:
+  HFIM's RTL testbenches: PicoRV32 (YosysHQ ef203c2, RV32I) and openC906 (T-Head b0c06eb,
+  RV64GC) verilated with Verilator 5.030; bit flips and stuck-at faults on the cores'
+  state elements at a clock cycle.
+core: ">=1.19.3,<2"           # 1.19.3 runs it one process per fault; 1.20.0 reads batch: and read_trace:; 1.21.0 checkpoints: and riscv64 (openC906) by the campaign's arch
 backends: [rtl]
 protocol: 1                      # the testbench's JSON contract (PROTOCOL.md)
 # The testbench takes --batch: one process runs fault after fault, read from
@@ -19,10 +24,16 @@ batch: true
 # run never reads (PROTOCOL.md). A core that does not read this key never
 # asks for it.
 read_trace: true
-designs: [picorv32]              # the CPU designs this package verilates
-boards: [hfim-rtl-picorv32]      # board.yaml board.name this package simulates
+# The testbench takes --checkpoints-out, --checkpoints and --early-stop: the
+# golden's checkpoints, a fault run started from the last one before its
+# cycle and a bit flip stopped once its state is the golden's again
+# (PROTOCOL.md). A core that does not read this key runs every fault from
+# reset.
+checkpoints: true
+designs: [picorv32, c906]        # the CPU designs this package verilates
+boards: [hfim-rtl-picorv32, hfim-rtl-c906]   # board.yaml board.name this package simulates
 # No sdk: section: the image carries no compiler. A benchmark builds with the
-# host's riscv64-unknown-elf-gcc (hfim-sdk 1.6, --arch riscv32).
+# host's riscv64-unknown-elf-gcc (hfim-sdk 1.6, --arch riscv32 or riscv64).
 archs:
   riscv32:
     machine: hfim-rtl-picorv32
@@ -33,18 +44,26 @@ archs:
     ram_size: "0x20000"
     exit_device: "0x100000"      # the sifive_test word hfim-sdk's fim_exit() writes
     targets: share/picorv32/targets.json   # under the form's root; "dead": "param" tags (dead.txt)
+  riscv64:
+    machine: hfim-rtl-c906
+    cpu: c906
+    cpus: [c906]
+    design: c906
+    ram_base: "0x80000000"       # QEMU virt's RAM base: the C906 template's link.ld unchanged
+    ram_size: "0x4000000"
+    exit_device: "0x100000"
+    targets: share/c906/targets.json       # the flip-flops; x1..x31 tagged "arch_reg"
 runtime:
   docker:
-    image: hfim-sim-rtl:0.3.0
+    image: hfim-sim-rtl:0.4.0
     root: /opt/hfim-rtl
     binary:
       riscv32: /opt/hfim-rtl/bin/hfim-rtl-picorv32
-    prebuilt:
-      ref: ghcr.io/hi-rest/hfim-sim-rtl@sha256:7791d180655d7d25f33614a47b2ef5659f6e70b3aea040b99aafd1d00b058c41
-      platforms: [linux/amd64, linux/arm64]   # amd64 on every host, as hfim-sim-gem5
+      riscv64: /opt/hfim-rtl/bin/hfim-rtl-c906
   native:
     install: install.sh      # Verilator 5.030 from source, then the testbench
     root: ${HFIM_SIM_RTL}
     binary:
       riscv32: ${HFIM_SIM_RTL}/bin/hfim-rtl-picorv32
+      riscv64: ${HFIM_SIM_RTL}/bin/hfim-rtl-c906
 firmware: []

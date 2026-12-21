@@ -1,19 +1,29 @@
 # Testbench contract, protocol 1
 
 `hfim-rtl-<design>` runs one program from reset with at most one fault and
-prints one JSON object as the last line of its stdout. HFIM reads it with
+prints one JSON object as the last line of its stdout. The package has two
+designs, each a testbench of its own with this contract: `hfim-rtl-picorv32`
+(the manifest's `archs.riscv32`) and `hfim-rtl-c906` (`archs.riscv64`, 0.4.0;
+[openC906](#openc906)). HFIM runs the one its campaign's `arch` names
+(riscv32 when it names none), and the campaign's board must be that arch's
+`machine`. HFIM reads it with
 `fim/core/rtl_protocol.py`. The manifest's `protocol: 1` names this contract.
 With `--batch` (0.3.0, the manifest's `batch: true`) one process runs fault
 after fault and prints one such object per fault (see [Batch mode](#batch-mode)).
+With checkpoints (0.4.0, the manifest's `checkpoints: true`) a fault run
+starts from the golden's state at a cycle before the fault, and a bit flip
+can stop early (see [Checkpoints](#checkpoints)).
 
 ## Command line
 
 ```text
 hfim-rtl-picorv32 --program <elf|hex|-> [--max-cycles N] [--init-addr A]
                   [--observe ADDR:SIZE]... [--fault TARGET:BIT:CYCLE:MODEL]
-                  [--read-trace]
+                  [--read-trace] [--checkpoints-out <file|-> [--checkpoint-count N]]
+                  [--checkpoints <file|-> [--early-stop M]]
 hfim-rtl-picorv32 --batch --program <elf|hex|-> [--max-cycles N] [--init-addr A]
                   [--observe ADDR:SIZE]... [--read-trace]
+                  [--checkpoints <file|-> [--early-stop M]]
 hfim-rtl-picorv32 --list-targets <names file>
 ```
 
@@ -26,12 +36,18 @@ hfim-rtl-picorv32 --list-targets <names file>
 | `--fault` | `TARGET`: a state element (`reg_pc`, `cpuregs[10]`); `BIT`: inside its width; `CYCLE`: from 0; `MODEL`: `bitflip`, `stuck0`, `stuck1` |
 | `--batch` | the faults come on stdin, one per line (no `--fault`) |
 | `--read-trace` | add `read_trace` to the result: the targets the run never reads (0.3.0, the manifest's `read_trace: true`) |
+| `--checkpoints-out` | a run without a fault (the golden) writes its checkpoints there; `-` frames them on stdout (0.4.0) |
+| `--checkpoint-count` | the most checkpoints `--checkpoints-out` keeps (default 64) |
+| `--checkpoints` | a fault run starts from the golden's checkpoints in that file; `-` reads them from stdin, after the program (0.4.0) |
+| `--early-stop` | with `--checkpoints`: the checkpoints after a bit flip at which its state is compared with the golden's (default 0: none) |
 
 Cycle 0 is the first rising edge with `resetn` high (after 10 reset cycles).
 `bitflip` XORs the bit once, right after the rising edge of `CYCLE`. `stuck0`
 and `stuck1` force it after every rising edge from `CYCLE` to the end.
 
 ## The memory map (PicoRV32)
+
+The openC906 map is in [openC906](#openc906).
 
 | Address | What |
 |---|---|
@@ -133,3 +149,166 @@ option or program is still an exit with 2 before the first line.
 
 In the docker form the client runs `docker run -i` and writes the program and
 the fault lines to the container's stdin: no file of the client is mounted.
+
+## Checkpoints
+
+0.4.0, the manifest's `checkpoints: true`. A core that does not read the
+key never passes these options, and a run without them is the run of 0.3.0,
+record for record (the model is built with Verilator's `--savable`, which
+adds the save and restore functions and changes nothing it computes).
+
+**The golden.** `--checkpoints-out FILE` on a run without `--fault` takes a
+checkpoint at the start of every cycle `c` that is a multiple of the
+interval `K`: the state from which the loop runs cycle `c` (before its
+falling edge). The interval starts at 1 and doubles, dropping every other
+checkpoint, whenever there would be more than `--checkpoint-count` (64), so
+a run of any length keeps between half that many and that many, evenly
+spaced: on `sum` (851 cycles) `K` is 16 and there are 54, cycles 0 to 848.
+A checkpoint is the whole state the rest of the run depends on:
+
+- the model's, as Verilator's `--savable` serializes it: every variable of
+  the verilated design (flip-flops, register file, inputs the testbench
+  drives, Verilator's own internal state);
+- the testbench's own: the RAM (the memory model, kept as the words that
+  differ from the RAM at reset), the cycle of the first fetch of
+  `--init-addr` and the MMIO result word. The cycle counter is the
+  checkpoint's cycle; the exit device and the end marker end the run, so a
+  run that goes on has written neither;
+- the hash of both (64-bit, over the model's bytes, the testbench's fields
+  and the whole RAM).
+
+The file also holds how the run ended (status, crash reason, exit code,
+cycle, and the testbench's state then), the hash of the testbench binary
+and a hash of the program and the `--init-addr` and `--observe` options.
+Its layout is in `tb/checkpoint.h`. With `-` the testbench prints, before
+the result line, a line `hfim-checkpoints <size>`, the file's bytes and a
+newline; HFIM splits them off. The result line is the one the same run
+without `--checkpoints-out` prints.
+
+**A fault run.** With `--checkpoints FILE` the testbench restores the last
+checkpoint at or before the fault's cycle (model, RAM, fields) and runs
+from there instead of from reset: up to that cycle a faulty run is the
+golden. With `--early-stop M`, a bit flip then compares its state with the
+golden's at each of the next `M` checkpoints after its cycle: the model's
+state byte for byte, then (when it is equal) the testbench's fields and the
+whole RAM, and the hash of the whole, which must be the checkpoint's. A
+hash alone never makes a fault masked. At the
+first one that is equal the rest of the run is the golden's, so the
+testbench stops there and reports the golden's end: `status`,
+`crash_reason`, `exit_code`, `cycles`, `fim_init_cycle`, `mmio_result` and
+`observed` are the golden's, `fault` is this run's (written before the
+checkpoint). That is the record the run to the end gives. A fault still
+different after `M` checkpoints (latent) runs to the end as without
+`--early-stop`, and so does every stuck-at: it goes on forcing its bit, so
+a state equal to the golden's at one cycle says nothing of the next. No
+comparison is made when the golden ended at or after this run's
+`--max-cycles`. A state that differs only in a variable that no longer
+matters is not equal: the comparison can miss a cut, never make a wrong one.
+
+The record gets one more field (a core that reads protocol 1 ignores it):
+
+```json
+"checkpoint": {"restored": 288, "compared": 1, "cut": 304}
+```
+
+`restored` is the checkpoint the run started from (null: from reset),
+`compared` the checkpoints compared, `cut` the cycle it stopped at (null:
+it ran to the end).
+
+`--checkpoints -` reads the file from stdin as `--program -` reads the
+program, after it: a line with its size in bytes, then the bytes. In batch
+mode it is read once, before the fault lines, and every fault starts from
+it. In the docker form the client sends both on `docker run -i`'s stdin
+(`--program - --checkpoints -`), so nothing is mounted. A file of another
+build of the testbench, of another program or other `--init-addr` and
+`--observe` options, or a damaged one is a usage error (exit 2, before any
+fault). `--checkpoints-out` with `--fault` or `--batch`, `--checkpoints`
+with `--read-trace`, and `--early-stop` without `--checkpoints` are too.
+
+Nothing in the checkpoint container is PicoRV32's: another design's
+testbench serializes its own model the same way and encodes its own
+memories and devices as the testbench part.
+
+## openC906
+
+`hfim-rtl-c906` (0.4.0) is the same contract on T-Head's openC906 (commit
+b0c06eb, RV64GC, its default configuration: FPU, 32 KiB I-cache and
+D-cache, Sv39 MMU, PMP), verilated with `designs/c906/c906_top.sv` around it.
+Every option above means the same; what differs:
+
+- `--program` is a 64-bit RISC-V ELF (no hex form), every PT_LOAD segment in
+  the RAM; the reset vector (RVBA) is its entry. Cycle 0 is the first rising
+  edge with `rst_b` high, after 16 reset cycles.
+- The testbench is the slave of the core's 128-bit AXI4 port (INCR, WRAP and
+  FIXED bursts, up to four outstanding a channel, answered in order), with
+  the memory map of QEMU virt, so a program linked for the C906 QEMU
+  template runs unchanged:
+
+  | Address | What |
+  |---|---|
+  | `0x80000000` to `0x83ffffff` | RAM, 64 MiB |
+  | `0x100000` | exit device (sifive_test), as PicoRV32's |
+  | `0x10000000` | UART, a 16550 subset: bytes written to THR go to `uart`, LSR reads `0x60` |
+
+  Any other address is answered with DECERR (read or write) and counted in
+  `bus_errors`; the core raises an access fault for it.
+- A run ends as `crash` at the first exception the core takes (the retire
+  unit's `rtu_yy_xx_expt_vld`, brought out by the wrapper): a bare-metal
+  program has no handler. `crash_reason` is `trap: <cause> (mcause <n>)`,
+  with `, first bus error at 0x..` when the bus answered DECERR before it.
+  Interrupts are not exceptions (no interrupt source is wired).
+- The record has these fields more (a core that reads protocol 1 ignores
+  them); `mmio_result` is always null:
+
+  ```json
+  "instret": 59199, "fim_init_instret": 7386, "axi_beats": {"r": 8224, "w": 563},
+  "bus_errors": 0, "uart": "",
+  "fault": {..., "instret": 28608}
+  ```
+
+  `instret` is the instructions the core retired (its retire port),
+  `fim_init_instret` the count with the first instruction of fim_init, and
+  `fault.instret` the count when the fault was written (the instructions
+  retired before the rising edge of its cycle). `--gprs` adds `gprs`
+  (x1 to x31 at the end), and `--trace-retire` prints `retire <cycle>
+  <instret> <pc>` on stderr for every instruction; neither is used by HFIM.
+- `--read-trace` judges no element: `read_trace` is `{"elements": [],
+  "never_read": []}`. The register file has three read ports, forwarding and
+  the FPU's; nothing is pruned as never read on this design.
+- A checkpoint's testbench part holds the AXI slave's queues, the counters
+  above and the UART, and the RAM as the 8-byte words that differ from the
+  program, in address order; the hash is over the model's bytes and that
+  encoding (equal states encode to equal bytes). A checkpoint file of
+  `mmult` (108,325 cycles) is about 20 MB: 64 checkpoints of about 300 KB
+  of model state.
+- Early stop also cuts a bit flip whose state, at a compared checkpoint,
+  differs from the golden's only in registers of the integer (x1 to x31)
+  or floating-point (f0 to f31) register file that the golden never reads
+  again: their index is on none of the file's three read ports at any
+  cycle from that checkpoint to the golden's end (the golden samples the
+  ports every cycle; the last read of each register is in the checkpoint
+  file, after the end record). A register's flops leave its file only
+  through those three muxes, which its index selects, so it reaches
+  nothing for the rest of the run, and no record field holds it. The
+  testbench sets those registers to the golden's values, evaluates both
+  states once and compares them byte for byte (then the testbench state
+  and the hash); if they are equal the run ends as the golden did, and
+  `checkpoint` names them: `"unread": ["x8"]`. Otherwise the run goes on
+  from its own state, unchanged. A register file's index field that a
+  non-register instruction leaves on a port counts as a read, so the check
+  can miss a cut, never make a wrong one. `--diff-names FILE` (a
+  diagnosis) prints on stderr, at each compared checkpoint that differs,
+  which of the named elements and testbench fields differ; `--trace-retire`
+  also prints the read indices (`rd <cycle> <reg>`) and the integer write
+  strobes (`wb <cycle> <reg> <port>`).
+- The targets (`share/c906/targets.json`) are the flip-flops of every
+  instance below `c906_top` (4,317, 30,128 bits), named by their instance
+  path (`x_cpu_top.x_aq_top_0.x_aq_core.x_aq_rtu_top.x_aq_rtu_retire.retire_vld`),
+  minus the wrapper's own (`designs/c906/exclude.txt`). The integer
+  registers carry `"arch_reg": "x1"` to `"x31"` (`designs/c906/arch_regs.txt`;
+  each is a 64-bit flop bank, `x_aq_idu_id_gpr_gated_reg_<n>.reg_dout`), and
+  317 targets (2,127 bits) are `"dead": "param"` (`designs/c906/dead.txt`,
+  from Yosys, as PicoRV32's). The memories (cache data and tags, BHT, JTLB:
+  585,566 bits more) are no targets unless the package is built with
+  `HFIM_RTL_C906_MEMORIES=1`, which adds them one target per word (332,628
+  targets, a 71 MB list) as `"kind": "memory_word"`.

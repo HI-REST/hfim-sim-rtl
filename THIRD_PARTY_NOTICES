@@ -1,0 +1,13 @@
+Third-party notices
+
+HFIM's own files in this repository are under the MIT License (LICENSE).
+The following paths keep the terms of their upstream projects.
+
+designs/picorv32/picorv32.v
+  PicoRV32 by Claire Xenia Wolf, YosysHQ/picorv32 at ef203c2
+  Licence: ISC, see designs/picorv32/COPYING.
+
+designs/c906/openc906/
+  openC906 by T-Head Semiconductor Co., Ltd., T-Head-Semi/openc906 at b0c06eb
+  Licence: Apache-2.0, see designs/c906/openc906/LICENSE. Unmodified; the build
+  applies designs/c906/patches/ to a scratch copy (NOTICE.md says what changes).

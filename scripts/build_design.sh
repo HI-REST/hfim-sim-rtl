@@ -2,17 +2,33 @@
 # SPDX-FileCopyrightText: 2026 HI-REST and the HFIM contributors
 # SPDX-License-Identifier: MIT
 #
-# Verilate PicoRV32 with HFIM's testbench into a prefix. The Dockerfile and
-# install.sh both run it, so the two forms build the same way:
+# Verilate the package's designs with HFIM's testbenches into a prefix. The
+# Dockerfile and install.sh both run it, so the two forms build the same way:
 #
-#   <prefix>/bin/hfim-rtl-picorv32           the testbench
-#   <prefix>/share/picorv32/targets.json     the fault targets
+#   <prefix>/bin/hfim-rtl-picorv32           the PicoRV32 testbench
+#   <prefix>/share/picorv32/targets.json     its fault targets
 #   <prefix>/share/picorv32/SHA256SUMS       their hash and the design's
+#   <prefix>/bin/hfim-rtl-c906               the openC906 testbench
+#   <prefix>/share/c906/targets.json         its fault targets
+#   <prefix>/share/c906/SHA256SUMS           their hash, the file list's and the patches'
 #
-# Usage: scripts/build_design.sh <verilator> <prefix> <scratch dir>
+# Usage: scripts/build_design.sh <verilator> <prefix> <scratch dir> [design...]
+#        (designs: picorv32 c906; default both)
+#
+# HFIM_RTL_C906_MEMORIES=1 also makes the C906's memories (the cache data
+# and tag arrays, the branch history table, the JTLB) fault targets, one
+# target per word: a target list of 332,628 targets
+# (71 MB) instead of 4,317. Off by default.
 set -euo pipefail
 VERILATOR=$1 PREFIX=$2 WORK=$3
+shift 3
+DESIGNS=("$@")
+[ ${#DESIGNS[@]} -gt 0 ] || DESIGNS=(picorv32 c906)
 cd "$(dirname "$0")/.."
+ROOT=$PWD
+JOBS="${HFIM_RTL_JOBS:-4}"
+
+picorv32() {
 mkdir -p "$WORK" "$PREFIX/bin" "$PREFIX/share/picorv32"
 # The state elements: variables assigned with a non-blocking assignment,
 # from Verilator's own AST, minus the design's exclusions.
@@ -20,7 +36,8 @@ mkdir -p "$WORK" "$PREFIX/bin" "$PREFIX/share/picorv32"
     --top-module picorv32 designs/picorv32/picorv32.v
 python3 scripts/state_elements.py "$WORK/ast.json" picorv32 \
     | python3 scripts/exclude.py designs/picorv32/exclude.txt > "$WORK/state_elements.txt"
-"$VERILATOR" --cc --exe --build -j "${HFIM_RTL_JOBS:-4}" -O2 --vpi --public-flat-rw \
+# --savable: the testbench saves and restores the model (checkpoints, PROTOCOL.md).
+"$VERILATOR" --cc --exe --build -j "$JOBS" -O2 --vpi --public-flat-rw --savable \
     -Wno-fatal -Wno-lint -Wno-style --top-module picorv32 -Mdir "$WORK/obj" \
     designs/picorv32/picorv32.v "$PWD/tb/tb_picorv32.cpp" -o hfim-rtl-picorv32
 cp "$WORK/obj/hfim-rtl-picorv32" "$PREFIX/bin/"
@@ -34,3 +51,75 @@ cp "$WORK/obj/hfim-rtl-picorv32" "$PREFIX/bin/"
 cp designs/picorv32/picorv32.v designs/picorv32/COPYING "$PREFIX/share/picorv32/"
 (cd "$PREFIX/share/picorv32" && sha256sum targets.json picorv32.v > SHA256SUMS)
 rm -rf "$WORK/obj" "$WORK/ast.json" "$WORK/state_elements.txt"
+}
+
+c906() {
+local W="$WORK/c906" S="$WORK/c906/src" share="$PREFIX/share/c906"
+local warn="-Wno-fatal -Wno-lint -Wno-style -Wno-UNOPTFLAT -Wno-MULTIDRIVEN"
+local mem=()
+[ "${HFIM_RTL_C906_MEMORIES:-0}" = 1 ] && mem=(--memories)
+rm -rf "$W" && mkdir -p "$W" "$PREFIX/bin" "$share"
+# The vendored sources are upstream's, file for file (scripts/openc906_check.sh
+# compares them with the pinned commit and this list).
+(cd designs/c906/openc906 && sha256sum --quiet -c ../openc906.sha256) || {
+    echo "designs/c906/openc906 differs from designs/c906/openc906.sha256" >&2; exit 1; }
+# The vendored openC906 subset (designs/c906/openc906, as upstream has it)
+# with the patches Verilator needs, in the scratch dir: the checkout is
+# never modified.
+cp -a designs/c906 "$S"
+for p in "$S"/patches/*.patch; do
+    patch -s -p1 -d "$S/openc906" < "$p"
+done
+cd "$S"
+local srcs
+srcs=$(grep -v '^//' c906.f)
+# The state elements: as PicoRV32's, over the instance tree (one name per
+# instance), the flip-flops only unless the memories are asked for; the
+# generated .vlt makes exactly those variables public, so the rest of the
+# design is optimised as if it had no VPI (G0: --public-flat-rw costs 4x).
+# shellcheck disable=SC2086
+"$VERILATOR" --json-only --json-only-output "$W/ast.json" $warn --top-module c906_top $srcs
+python3 "$ROOT/scripts/state_elements_hier.py" "${mem[@]}" --exclude exclude.txt "$W/ast.json" c906_top \
+    > "$W/state_elements.txt"
+python3 "$ROOT/scripts/state_elements_hier.py" --vlt "${mem[@]}" --exclude exclude.txt "$W/ast.json" c906_top \
+    > "$W/targets.vlt"
+rm -f "$W/ast.json"
+# The register files' read indices and write strobes, read (not written) by
+# the testbench: the golden's last read of each register (checkpoints) and
+# --trace-retire.
+for v in dp_gpr_src0_reg dp_gpr_src1_reg dp_gpr_src2_reg dp_gpr_wb0_vld dp_gpr_wb1_vld; do
+    echo "public_flat_rd -module \"aq_idu_id_gpr\" -var \"$v\""
+done >> "$W/targets.vlt"
+for v in dp_gpr_fp_src0_reg dp_gpr_fp_src1_reg dp_gpr_fp_src2_reg; do
+    echo "public_flat_rd -module \"aq_vidu_vid_gpr_fp\" -var \"$v\""
+done >> "$W/targets.vlt"
+# shellcheck disable=SC2086
+"$VERILATOR" --cc --exe --build -j "$JOBS" -O3 --vpi --savable --x-assign fast --x-initial fast \
+    -MAKEFLAGS OPT_FAST=-O2 $warn --top-module c906_top -Mdir "$W/obj" \
+    "$W/targets.vlt" $srcs "$ROOT/tb/tb_c906.cpp" -o hfim-rtl-c906
+cp "$W/obj/hfim-rtl-c906" "$PREFIX/bin/"
+cd "$ROOT"
+# The general-purpose registers x1..x31 are tagged with their name
+# ("arch_reg": "x10"), so a campaign can name them as the ISA does; the
+# targets Yosys finds dead with this wrapper's ties (designs/c906/dead.txt,
+# scripts/dead_elements.sh c906) are tagged "dead": "param". The dead
+# flip-flops that are no target (port aliases, Yosys's own) are skipped.
+"$PREFIX/bin/hfim-rtl-c906" --list-targets "$W/state_elements.txt" \
+    | python3 scripts/exclude.py --json designs/c906/exclude.txt \
+    | python3 scripts/arch_regs.py designs/c906/arch_regs.txt \
+    | python3 scripts/dead.py tag designs/c906/dead.txt 2> "$W/dead.err" \
+    > "$share/targets.json"
+cp designs/c906/openc906/LICENSE "$share/LICENSE.openc906"
+cp designs/c906/c906.f "$share/"
+cp designs/c906/patches/*.patch "$share/"
+(cd "$share" && sha256sum targets.json c906.f ./*.patch > SHA256SUMS)
+rm -rf "$W"
+}
+
+for d in "${DESIGNS[@]}"; do
+    case $d in
+        picorv32) picorv32 ;;
+        c906) c906 ;;
+        *) echo "unknown design $d (picorv32, c906)" >&2; exit 2 ;;
+    esac
+done
