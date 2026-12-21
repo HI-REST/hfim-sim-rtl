@@ -16,7 +16,7 @@ description: >-
 # A core before 1.21.0 always runs archs.riscv32 and accepts the boards
 # list as a whole, so it would run a riscv64 (openC906) campaign on PicoRV32:
 # the package names 1.21.0, the first core that picks the design by arch.
-# (0.4.0 named >=1.19.3; those cores keep 0.3.0.)
+# (0.4.0 named >=1.19.3; those cores keep 0.3.0 and 0.4.0.)
 core: ">=1.21.0,<2"           # 1.21.0 reads batch:, read_trace:, checkpoints: and picks the design by the campaign's arch
 backends: [rtl]
 protocol: 1                      # the testbench's JSON contract (PROTOCOL.md)
