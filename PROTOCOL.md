@@ -5,15 +5,20 @@ prints one JSON object as the last line of its stdout. HFIM reads it with
 `fim/core/rtl_protocol.py`. The manifest's `protocol: 1` names this contract.
 With `--batch` (0.3.0, the manifest's `batch: true`) one process runs fault
 after fault and prints one such object per fault (see [Batch mode](#batch-mode)).
+With checkpoints (0.4.0, the manifest's `checkpoints: true`) a fault run
+starts from the golden's state at a cycle before the fault, and a bit flip
+can stop early (see [Checkpoints](#checkpoints)).
 
 ## Command line
 
 ```text
 hfim-rtl-picorv32 --program <elf|hex|-> [--max-cycles N] [--init-addr A]
                   [--observe ADDR:SIZE]... [--fault TARGET:BIT:CYCLE:MODEL]
-                  [--read-trace]
+                  [--read-trace] [--checkpoints-out <file|-> [--checkpoint-count N]]
+                  [--checkpoints <file|-> [--early-stop M]]
 hfim-rtl-picorv32 --batch --program <elf|hex|-> [--max-cycles N] [--init-addr A]
                   [--observe ADDR:SIZE]... [--read-trace]
+                  [--checkpoints <file|-> [--early-stop M]]
 hfim-rtl-picorv32 --list-targets <names file>
 ```
 
@@ -26,6 +31,10 @@ hfim-rtl-picorv32 --list-targets <names file>
 | `--fault` | `TARGET`: a state element (`reg_pc`, `cpuregs[10]`); `BIT`: inside its width; `CYCLE`: from 0; `MODEL`: `bitflip`, `stuck0`, `stuck1` |
 | `--batch` | the faults come on stdin, one per line (no `--fault`) |
 | `--read-trace` | add `read_trace` to the result: the targets the run never reads (0.3.0, the manifest's `read_trace: true`) |
+| `--checkpoints-out` | a run without a fault (the golden) writes its checkpoints there; `-` frames them on stdout (0.4.0) |
+| `--checkpoint-count` | the most checkpoints `--checkpoints-out` keeps (default 64) |
+| `--checkpoints` | a fault run starts from the golden's checkpoints in that file; `-` reads them from stdin, after the program (0.4.0) |
+| `--early-stop` | with `--checkpoints`: the checkpoints after a bit flip at which its state is compared with the golden's (default 0: none) |
 
 Cycle 0 is the first rising edge with `resetn` high (after 10 reset cycles).
 `bitflip` XORs the bit once, right after the rising edge of `CYCLE`. `stuck0`
@@ -133,3 +142,82 @@ option or program is still an exit with 2 before the first line.
 
 In the docker form the client runs `docker run -i` and writes the program and
 the fault lines to the container's stdin: no file of the client is mounted.
+
+## Checkpoints
+
+0.4.0, the manifest's `checkpoints: true`. A core that does not read the
+key never passes these options, and a run without them is the run of 0.3.0,
+record for record (the model is built with Verilator's `--savable`, which
+adds the save and restore functions and changes nothing it computes).
+
+**The golden.** `--checkpoints-out FILE` on a run without `--fault` takes a
+checkpoint at the start of every cycle `c` that is a multiple of the
+interval `K`: the state from which the loop runs cycle `c` (before its
+falling edge). The interval starts at 1 and doubles, dropping every other
+checkpoint, whenever there would be more than `--checkpoint-count` (64), so
+a run of any length keeps between half that many and that many, evenly
+spaced: on `sum` (851 cycles) `K` is 16 and there are 54, cycles 0 to 848.
+A checkpoint is the whole state the rest of the run depends on:
+
+- the model's, as Verilator's `--savable` serializes it: every variable of
+  the verilated design (flip-flops, register file, inputs the testbench
+  drives, Verilator's own internal state);
+- the testbench's own: the RAM (the memory model, kept as the words that
+  differ from the RAM at reset), the cycle of the first fetch of
+  `--init-addr` and the MMIO result word. The cycle counter is the
+  checkpoint's cycle; the exit device and the end marker end the run, so a
+  run that goes on has written neither;
+- the hash of both (64-bit, over the model's bytes, the testbench's fields
+  and the whole RAM).
+
+The file also holds how the run ended (status, crash reason, exit code,
+cycle, and the testbench's state then), the hash of the testbench binary
+and a hash of the program and the `--init-addr` and `--observe` options.
+Its layout is in `tb/checkpoint.h`. With `-` the testbench prints, before
+the result line, a line `hfim-checkpoints <size>`, the file's bytes and a
+newline; HFIM splits them off. The result line is the one the same run
+without `--checkpoints-out` prints.
+
+**A fault run.** With `--checkpoints FILE` the testbench restores the last
+checkpoint at or before the fault's cycle (model, RAM, fields) and runs
+from there instead of from reset: up to that cycle a faulty run is the
+golden. With `--early-stop M`, a bit flip then compares its state with the
+golden's at each of the next `M` checkpoints after its cycle: the model's
+state byte for byte, then (when it is equal) the testbench's fields and the
+whole RAM, and the hash of the whole, which must be the checkpoint's. A
+hash alone never makes a fault masked. At the
+first one that is equal the rest of the run is the golden's, so the
+testbench stops there and reports the golden's end: `status`,
+`crash_reason`, `exit_code`, `cycles`, `fim_init_cycle`, `mmio_result` and
+`observed` are the golden's, `fault` is this run's (written before the
+checkpoint). That is the record the run to the end gives. A fault still
+different after `M` checkpoints (latent) runs to the end as without
+`--early-stop`, and so does every stuck-at: it goes on forcing its bit, so
+a state equal to the golden's at one cycle says nothing of the next. No
+comparison is made when the golden ended at or after this run's
+`--max-cycles`. A state that differs only in a variable that no longer
+matters is not equal: the comparison can miss a cut, never make a wrong one.
+
+The record gets one more field (a core that reads protocol 1 ignores it):
+
+```json
+"checkpoint": {"restored": 288, "compared": 1, "cut": 304}
+```
+
+`restored` is the checkpoint the run started from (null: from reset),
+`compared` the checkpoints compared, `cut` the cycle it stopped at (null:
+it ran to the end).
+
+`--checkpoints -` reads the file from stdin as `--program -` reads the
+program, after it: a line with its size in bytes, then the bytes. In batch
+mode it is read once, before the fault lines, and every fault starts from
+it. In the docker form the client sends both on `docker run -i`'s stdin
+(`--program - --checkpoints -`), so nothing is mounted. A file of another
+build of the testbench, of another program or other `--init-addr` and
+`--observe` options, or a damaged one is a usage error (exit 2, before any
+fault). `--checkpoints-out` with `--fault` or `--batch`, `--checkpoints`
+with `--read-trace`, and `--early-stop` without `--checkpoints` are too.
+
+Nothing in the checkpoint container is PicoRV32's: another design's
+testbench serializes its own model the same way and encodes its own
+memories and devices as the testbench part.

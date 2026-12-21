@@ -14,15 +14,26 @@
 // the RAM reloaded), answered by one JSON line, the record the one-fault mode
 // prints for it.
 //
+// Checkpoints (0.4.0): a golden run with --checkpoints-out records the whole
+// state (the model's, through Verilator's --savable, and the testbench's: the
+// RAM, fim_init, the MMIO result) every K cycles. A fault run given them with
+// --checkpoints starts from the last one at or before its cycle instead of
+// from reset, and with --early-stop M a bit flip compares its state with the
+// golden's at the next M checkpoints: at the first equal one the rest of the
+// run is the golden's, so it stops there and reports the golden's end.
+//
 //   hfim-rtl-picorv32 --program <elf|hex|-> [--max-cycles N] [--init-addr A]
 //                     [--observe ADDR:SIZE]... [--fault TARGET:BIT:CYCLE:MODEL]
-//                     [--read-trace]
+//                     [--read-trace] [--checkpoints-out <file|-> [--checkpoint-count N]]
+//                     [--checkpoints <file|-> [--early-stop M]]
 //   hfim-rtl-picorv32 --batch --program <elf|hex|-> [--max-cycles N] [--init-addr A]
 //                     [--observe ADDR:SIZE]... [--read-trace]
+//                     [--checkpoints <file|-> [--early-stop M]]
 //   hfim-rtl-picorv32 --list-targets <names file>
 //
 // --program - reads the program from stdin: a line with its size in bytes,
-// then the bytes (in batch mode, before the fault lines).
+// then the bytes (in batch mode, before the fault lines); --checkpoints -
+// reads the checkpoint file the same way, after the program.
 //
 // MODEL is bitflip (XOR once after the rising edge of CYCLE), stuck0 or stuck1
 // (the bit forced after every rising edge from CYCLE to the end of the run).
@@ -31,6 +42,8 @@
 #include "Vpicorv32.h"
 #include "verilated.h"
 #include "verilated_vpi.h"
+
+#include "checkpoint.h"
 
 #include <elf.h>
 
@@ -54,6 +67,7 @@ static const uint32_t MMIO_DONE = 0x10000004;
 static const uint32_t DONE_MAGIC = 0x00C0FFEE;
 static const int RESET_CYCLES = 10;
 static const char* SCOPE = "TOP.picorv32.";
+using hfim_ckpt::hash_bytes;
 
 static void usage_error(const std::string& msg) {
     fprintf(stderr, "error: %s\n", msg.c_str());
@@ -384,6 +398,92 @@ static int list_targets(const std::string& names_file) {
     return 0;
 }
 
+// -- the testbench's own state and checkpoints -----------------------------
+
+// Everything outside the model the rest of a run reads: the RAM and what the
+// testbench has seen of fim_init and the MMIO result. With the model's
+// state it is the whole state of a run at a cycle (the exit device and the
+// end marker end the run, so a run that goes on has written neither).
+struct Bench {
+    std::vector<uint32_t> ram;
+    long long fim_init_cycle = -1;
+    bool have_result = false;
+    uint32_t mmio_result = 0;
+};
+
+// How a run ended.
+struct End {
+    std::string status = "timeout", crash_reason;
+    long long exit_code = -1, cycle = 0;
+};
+
+// A Bench as a checkpoint holds it: the RAM as the words that differ from
+// the RAM at reset (`base`).
+static std::vector<uint8_t> bench_bytes(const Bench& b, const std::vector<uint32_t>& base) {
+    hfim_ckpt::Writer w;
+    w.put((int64_t)b.fim_init_cycle);
+    w.put((uint8_t)b.have_result);
+    w.put(b.mmio_result);
+    std::vector<uint32_t> diff;
+    for (size_t i = 0; i < b.ram.size(); i++)
+        if (b.ram[i] != base[i]) {
+            diff.push_back((uint32_t)i);
+            diff.push_back(b.ram[i]);
+        }
+    w.put((uint32_t)(diff.size() / 2));
+    for (uint32_t v : diff) w.put(v);
+    return w.b;
+}
+
+static Bench bench_from(const std::vector<uint8_t>& bytes, const std::vector<uint32_t>& base) {
+    hfim_ckpt::Reader r(bytes);
+    Bench b;
+    b.fim_init_cycle = r.get<int64_t>();
+    b.have_result = r.get<uint8_t>() != 0;
+    b.mmio_result = r.get<uint32_t>();
+    b.ram = base;
+    uint32_t n = r.get<uint32_t>();
+    for (uint32_t k = 0; k < n; k++) {
+        uint32_t i = r.get<uint32_t>(), v = r.get<uint32_t>();
+        if (i >= b.ram.size()) throw hfim_ckpt::BadCheckpoints("checkpoint RAM word out of range");
+        b.ram[i] = v;
+    }
+    return b;
+}
+
+// The hash of a run's whole state: the model's serialized state, the
+// testbench's fields and the whole RAM.
+static uint64_t state_hash(const std::vector<uint8_t>& model, const Bench& b) {
+    uint64_t h = hash_bytes(model.data(), model.size());
+    int64_t f[3] = {b.fim_init_cycle, b.have_result, b.mmio_result};
+    h = hash_bytes(f, sizeof f, h);
+    return hash_bytes(b.ram.data(), b.ram.size() * 4, h);
+}
+
+static std::vector<uint8_t> end_bytes(const End& e, const Bench& b, const std::vector<uint32_t>& base) {
+    hfim_ckpt::Writer w;
+    w.str(e.status);
+    w.str(e.crash_reason);
+    w.put((int64_t)e.exit_code);
+    w.put((int64_t)e.cycle);
+    w.blob(bench_bytes(b, base));
+    return w.b;
+}
+
+// What the run depends on besides the build: the RAM at reset (the program)
+// and the options that change a record. --max-cycles is not one: a
+// checkpoint is used only before the cycle a run stops at.
+static uint64_t run_key(const std::vector<uint32_t>& ram, long long init_addr,
+                        const std::vector<Observe>& observe) {
+    uint64_t h = hash_bytes(ram.data(), ram.size() * 4);
+    h = hash_bytes(&init_addr, sizeof init_addr, h);
+    for (const Observe& o : observe) {
+        h = hash_bytes(&o.addr, sizeof o.addr, h);
+        h = hash_bytes(&o.size, sizeof o.size, h);
+    }
+    return h;
+}
+
 // What every run of one process shares: the program and the fixed options.
 struct Run {
     std::vector<uint32_t> ram;  // the RAM at reset, the program loaded
@@ -391,7 +491,45 @@ struct Run {
     long long init_addr = -1;
     std::vector<Observe> observe;
     bool read_trace = false;  // --read-trace: report the targets the run never reads
+    // --checkpoints-out: the run (a golden, no fault) records its checkpoints there.
+    std::string checkpoints_out;
+    size_t checkpoint_count = 64;
+    // --checkpoints: a fault run starts from the golden's last checkpoint at
+    // or before its cycle; with --early-stop M a bit flip compares its state
+    // with the golden's at the next M checkpoints, and ends as the golden
+    // did at the first that is equal.
+    bool checkpoints = false;
+    hfim_ckpt::File ck;
+    long long early_stop = 0;
+    End ck_end;  // how the golden ended, and its state then
+    Bench ck_end_bench;
 };
+
+// Read the checkpoint file and check it is this build's and this run's.
+static void load_checkpoints(Run& run, const std::string& path) {
+    run.ck = hfim_ckpt::File::parse(hfim_ckpt::read_input(path));
+    if (run.ck.build != hfim_ckpt::build_id())
+        throw hfim_ckpt::BadCheckpoints("the checkpoints were taken by another build of the testbench");
+    if (run.ck.key != run_key(run.ram, run.init_addr, run.observe))
+        throw hfim_ckpt::BadCheckpoints(
+            "the checkpoints are of another program or other --init-addr/--observe options");
+    hfim_ckpt::Reader r(run.ck.end);
+    run.ck_end.status = r.str();
+    run.ck_end.crash_reason = r.str();
+    run.ck_end.exit_code = r.get<int64_t>();
+    run.ck_end.cycle = r.get<int64_t>();
+    run.ck_end_bench = bench_from(r.blob(), run.ram);
+    for (const hfim_ckpt::Checkpoint& c : run.ck.cps) bench_from(c.bench, run.ram);  // every one readable
+    run.checkpoints = true;
+}
+
+static void checkpoints_from(Run& run, const std::string& path) {
+    try {
+        load_checkpoints(run, path);
+    } catch (const hfim_ckpt::BadCheckpoints& e) {
+        usage_error(e.what());
+    }
+}
 
 // A new model at reset: no state is carried from one run to the next.
 // PicoRV32 resets neither cpuregs nor many of its flops, so the batch mode
@@ -431,110 +569,39 @@ static void resolve_fault(Fault& fault) {
                        std::to_string(fault.el.width) + ")");
 }
 
-// One run from reset on `m`, with the fault resolved on it; its JSON record.
-static std::string simulate(const Run& run, Fault& fault, Sim& m) {
-    Vpicorv32* top = m.top.get();
-    const long long max_cycles = run.max_cycles, init_addr = run.init_addr;
-    std::vector<uint32_t> ram = run.ram;
-    ReadTrace trace;
-    trace.on = run.read_trace;
-    if (trace.on) {
-        trace_start(trace);
-        trace_sample(trace);
-    }
+// Whether the run's state at a checkpoint's cycle is the golden's there.
+// The model's state (a few hundred bytes) is compared first, byte for byte,
+// and the RAM only when it is equal; an equal state must then also have
+// the golden's hash, so the checkpoint is the one it claims to be. Nothing
+// is taken as equal on a hash alone.
+static bool same_state(const hfim_ckpt::Checkpoint& g, Vpicorv32& top, const Bench& b, const Run& run,
+                       hfim_ckpt::MemSave& saver, std::vector<uint8_t>& model) {
+    saver.save(top, model);
+    if (model != g.model) return false;
+    Bench gb = bench_from(g.bench, run.ram);
+    return gb.fim_init_cycle == b.fim_init_cycle && gb.have_result == b.have_result &&
+           gb.mmio_result == b.mmio_result && gb.ram == b.ram && state_hash(model, b) == g.hash;
+}
 
-    std::string status = "timeout", crash_reason;
-    long long exit_code = -1, fim_init_cycle = -1;
-    bool have_result = false;
-    uint32_t mmio_result = 0;
-    long long cycle = -RESET_CYCLES;
-    while (cycle < max_cycles) {
-        top->resetn = cycle >= 0;
-        top->clk = 0;
-        top->eval();
-
-        // Sample the bus before the edge, answer one cycle later (picorv32 testbench_ez).
-        bool next_ready = false, done = false;
-        uint32_t next_rdata = 0;
-        if (top->resetn && top->mem_valid && !top->mem_ready) {
-            uint32_t addr = top->mem_addr, wstrb = top->mem_wstrb, wdata = top->mem_wdata;
-            next_ready = true;
-            if (top->mem_instr && (long long)addr == init_addr && fim_init_cycle < 0) fim_init_cycle = cycle;
-            if (addr < RAM_BYTES) {
-                uint32_t& w = ram[addr >> 2];
-                if (wstrb) {
-                    for (int b = 0; b < 4; b++)
-                        if (wstrb & (1 << b)) w = (w & ~(0xffu << (8 * b))) | (wdata & (0xffu << (8 * b)));
-                } else {
-                    next_rdata = w;
-                }
-            } else if (addr == SIFIVE_TEST && wstrb) {
-                done = true;
-                if ((wdata & 0xffff) == 0x5555) {
-                    status = "completed";
-                    exit_code = 0;
-                } else if ((wdata & 0xffff) == 0x3333) {
-                    status = "completed";
-                    exit_code = wdata >> 16;
-                } else {
-                    status = "crash";
-                    crash_reason = "sifive_test write " + hex32(wdata);
-                }
-            } else if (addr == MMIO_RESULT && wstrb) {
-                mmio_result = wdata;
-                have_result = true;
-            } else if (addr == MMIO_DONE && wstrb && wdata == DONE_MAGIC) {
-                done = true;
-                if (have_result) {
-                    status = "completed";
-                    exit_code = 0;
-                } else {
-                    status = "crash";
-                    crash_reason = "end marker without result";
-                }
-            } else if (!(addr == MMIO_DONE && wstrb)) {
-                done = true;
-                status = "crash";
-                crash_reason = std::string("bus error ") + (wstrb ? "store" : top->mem_instr ? "fetch" : "load") +
-                               " at " + hex32(addr);
-            }
-        }
-        if (done) break;
-
-        top->clk = 1;
-        top->eval();
-        top->mem_ready = next_ready;
-        top->mem_rdata = next_rdata;
-        top->eval();
-
-        if (fault.on && cycle >= fault.cycle && (fault.model != BITFLIP || cycle == fault.cycle))
-            apply(fault, top);
-        if (trace.on) trace_sample(trace);
-
-        if (top->resetn && top->trap) {
-            status = "crash";
-            crash_reason = "trap";
-            break;
-        }
-        cycle++;
-    }
-
-    // One JSON object on one line.
-    std::string o = "{\"protocol\": " + std::to_string(PROTOCOL) + ", \"status\": " + json_str(status);
-    o += ", \"crash_reason\": " + (crash_reason.empty() ? std::string("null") : json_str(crash_reason));
-    o += ", \"exit_code\": " + (exit_code < 0 ? std::string("null") : std::to_string(exit_code));
-    o += ", \"cycles\": " + std::to_string(cycle);
-    o += ", \"max_cycles\": " + std::to_string(max_cycles);
-    o += ", \"fim_init_cycle\": " + (fim_init_cycle < 0 ? std::string("null") : std::to_string(fim_init_cycle));
-    o += ", \"mmio_result\": " + (have_result ? json_str(hex32(mmio_result)) : std::string("null"));
+// The JSON record of a run that ended as `end`, its RAM and fields `b`.
+static std::string record(const Run& run, const End& end, const Bench& b, const Fault& fault,
+                          const ReadTrace& trace, const std::string& checkpoint) {
+    std::string o = "{\"protocol\": " + std::to_string(PROTOCOL) + ", \"status\": " + json_str(end.status);
+    o += ", \"crash_reason\": " + (end.crash_reason.empty() ? std::string("null") : json_str(end.crash_reason));
+    o += ", \"exit_code\": " + (end.exit_code < 0 ? std::string("null") : std::to_string(end.exit_code));
+    o += ", \"cycles\": " + std::to_string(end.cycle);
+    o += ", \"max_cycles\": " + std::to_string(run.max_cycles);
+    o += ", \"fim_init_cycle\": " +
+         (b.fim_init_cycle < 0 ? std::string("null") : std::to_string(b.fim_init_cycle));
+    o += ", \"mmio_result\": " + (b.have_result ? json_str(hex32(b.mmio_result)) : std::string("null"));
     o += ", \"observed\": {";
-    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(ram.data());
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(b.ram.data());
     for (size_t i = 0; i < run.observe.size(); i++) {
         std::string h;
         for (uint32_t k = 0; k < run.observe[i].size; k++) {
-            char b[4];
-            snprintf(b, sizeof b, "%02x", bytes[run.observe[i].addr + k]);
-            h += b;
+            char hb[4];
+            snprintf(hb, sizeof hb, "%02x", bytes[run.observe[i].addr + k]);
+            h += hb;
         }
         o += (i ? ", " : "") + json_str(hex32(run.observe[i].addr)) + ": " + json_str(h);
     }
@@ -550,11 +617,164 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
                  ", \"reapplied\": " + std::to_string(fault.reapplied);
         o += "}";
     }
-    if (trace.on) {
-        o += ", \"read_trace\": " + trace_json(trace);
-        for (Element& e : trace.el) vpi_release_handle(e.h);
-    }
+    if (trace.on) o += ", \"read_trace\": " + trace_json(trace);
+    if (!checkpoint.empty()) o += ", \"checkpoint\": " + checkpoint;
     o += "}";
+    return o;
+}
+
+// One run on `m`, with the fault resolved on it; its JSON record. From
+// reset, or with --checkpoints from the golden's last checkpoint at or
+// before the fault's cycle (until then the run is the golden).
+static std::string simulate(const Run& run, Fault& fault, Sim& m) {
+    Vpicorv32* top = m.top.get();
+    const long long max_cycles = run.max_cycles, init_addr = run.init_addr;
+    Bench b;
+    b.ram = run.ram;
+    End end;
+    ReadTrace trace;
+    trace.on = run.read_trace;
+    if (trace.on) {
+        trace_start(trace);
+        trace_sample(trace);
+    }
+    const bool recording = !run.checkpoints_out.empty();
+    hfim_ckpt::Recorder rec;
+    rec.most = run.checkpoint_count;
+
+    long long cycle = -RESET_CYCLES;
+    // --checkpoints: where the run started, the checkpoints compared, and
+    // the one equal to the golden's (the run ended there as the golden did).
+    long long restored = -1, compared = 0, cut = -1, compare_left = 0;
+    std::vector<uint8_t> model;
+    hfim_ckpt::MemSave saver;
+    if (run.checkpoints && fault.on) {
+        const hfim_ckpt::Checkpoint* c = run.ck.at_or_before(fault.cycle);
+        if (c && c->cycle < max_cycles) {
+            hfim_ckpt::restore_model(*top, c->model);
+            b = bench_from(c->bench, run.ram);
+            cycle = restored = c->cycle;
+        }
+        // A stuck-at goes on writing its bit: a state equal to the golden's
+        // at one cycle says nothing of the next. A golden that ran past
+        // this run's last cycle is not how this run ends.
+        if (fault.model == BITFLIP && run.ck_end.cycle < max_cycles) compare_left = run.early_stop;
+    }
+
+    while (cycle < max_cycles) {
+        if (recording && rec.due(cycle)) {
+            hfim_ckpt::Checkpoint c;
+            c.cycle = cycle;
+            saver.save(*top, c.model);
+            c.hash = state_hash(c.model, b);
+            c.bench = bench_bytes(b, run.ram);
+            rec.add(std::move(c));
+        } else if (compare_left > 0 && fault.applied && cycle > fault.cycle &&
+                   (uint64_t)cycle % run.ck.every == 0) {
+            const hfim_ckpt::Checkpoint* g = run.ck.at(cycle);
+            if (!g) {
+                compare_left = 0;  // the golden had ended by now: this run has not
+            } else {
+                compare_left--;
+                compared++;
+                if (same_state(*g, *top, b, run, saver, model)) {
+                    cut = cycle;
+                    break;
+                }
+            }
+        }
+
+        top->resetn = cycle >= 0;
+        top->clk = 0;
+        top->eval();
+
+        // Sample the bus before the edge, answer one cycle later (picorv32 testbench_ez).
+        bool next_ready = false, done = false;
+        uint32_t next_rdata = 0;
+        if (top->resetn && top->mem_valid && !top->mem_ready) {
+            uint32_t addr = top->mem_addr, wstrb = top->mem_wstrb, wdata = top->mem_wdata;
+            next_ready = true;
+            if (top->mem_instr && (long long)addr == init_addr && b.fim_init_cycle < 0) b.fim_init_cycle = cycle;
+            if (addr < RAM_BYTES) {
+                uint32_t& w = b.ram[addr >> 2];
+                if (wstrb) {
+                    for (int k = 0; k < 4; k++)
+                        if (wstrb & (1 << k)) w = (w & ~(0xffu << (8 * k))) | (wdata & (0xffu << (8 * k)));
+                } else {
+                    next_rdata = w;
+                }
+            } else if (addr == SIFIVE_TEST && wstrb) {
+                done = true;
+                if ((wdata & 0xffff) == 0x5555) {
+                    end.status = "completed";
+                    end.exit_code = 0;
+                } else if ((wdata & 0xffff) == 0x3333) {
+                    end.status = "completed";
+                    end.exit_code = wdata >> 16;
+                } else {
+                    end.status = "crash";
+                    end.crash_reason = "sifive_test write " + hex32(wdata);
+                }
+            } else if (addr == MMIO_RESULT && wstrb) {
+                b.mmio_result = wdata;
+                b.have_result = true;
+            } else if (addr == MMIO_DONE && wstrb && wdata == DONE_MAGIC) {
+                done = true;
+                if (b.have_result) {
+                    end.status = "completed";
+                    end.exit_code = 0;
+                } else {
+                    end.status = "crash";
+                    end.crash_reason = "end marker without result";
+                }
+            } else if (!(addr == MMIO_DONE && wstrb)) {
+                done = true;
+                end.status = "crash";
+                end.crash_reason = std::string("bus error ") + (wstrb ? "store" : top->mem_instr ? "fetch" : "load") +
+                                   " at " + hex32(addr);
+            }
+        }
+        if (done) break;
+
+        top->clk = 1;
+        top->eval();
+        top->mem_ready = next_ready;
+        top->mem_rdata = next_rdata;
+        top->eval();
+
+        if (fault.on && cycle >= fault.cycle && (fault.model != BITFLIP || cycle == fault.cycle))
+            apply(fault, top);
+        if (trace.on) trace_sample(trace);
+
+        if (top->resetn && top->trap) {
+            end.status = "crash";
+            end.crash_reason = "trap";
+            break;
+        }
+        cycle++;
+    }
+    end.cycle = cycle;
+    if (cut >= 0) {
+        // From here on the run is the golden: it ends as the golden did.
+        end = run.ck_end;
+        b = run.ck_end_bench;
+    }
+
+    if (recording) {
+        rec.file.build = hfim_ckpt::build_id();
+        rec.file.key = run_key(run.ram, run.init_addr, run.observe);
+        rec.file.end = end_bytes(end, b, run.ram);
+        hfim_ckpt::write_output(run.checkpoints_out, rec.file.bytes());
+    }
+    std::string ck;
+    if (run.checkpoints && fault.on) {
+        auto num = [](long long v) { return v < 0 ? std::string("null") : std::to_string(v); };
+        ck = "{\"restored\": " + num(restored) + ", \"compared\": " + std::to_string(compared) +
+             ", \"cut\": " + num(cut) + "}";
+    }
+    std::string o = record(run, end, b, fault, trace, ck);
+    if (trace.on)
+        for (Element& e : trace.el) vpi_release_handle(e.h);
     return o;
 }
 
@@ -596,6 +816,7 @@ int main(int argc, char** argv) {
     std::string program, names_file;
     Run run;
     Fault fault;
+    std::string checkpoints;
     bool list = false, batch_mode = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -623,17 +844,32 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--batch") batch_mode = true;
         else if (a == "--read-trace") run.read_trace = true;
-        else if (a == "--list-targets") {
+        else if (a == "--checkpoints-out") run.checkpoints_out = next();
+        else if (a == "--checkpoint-count") {
+            long long n = atoll(next().c_str());
+            if (n < 2) usage_error("--checkpoint-count must be 2 or more");
+            run.checkpoint_count = (size_t)n;
+        } else if (a == "--checkpoints") checkpoints = next();
+        else if (a == "--early-stop") {
+            run.early_stop = atoll(next().c_str());
+            if (run.early_stop < 0) usage_error("--early-stop must be 0 or more");
+        } else if (a == "--list-targets") {
             list = true;
             names_file = next();
         } else usage_error("unknown argument " + a);
     }
+    if (!run.checkpoints_out.empty() && (batch_mode || fault.on || !checkpoints.empty()))
+        usage_error("--checkpoints-out is for a run without a fault (the golden)");
+    if (!checkpoints.empty() && run.read_trace)
+        usage_error("--checkpoints starts a run from a checkpoint: no --read-trace");
+    if (run.early_stop && checkpoints.empty()) usage_error("--early-stop compares with --checkpoints");
 
     if (batch_mode) {
         if (list || fault.on) usage_error("--batch reads its faults from stdin: no --fault or --list-targets");
         if (program.empty()) usage_error("--program is required");
         run.ram.assign(RAM_BYTES / 4, 0);
         load_program(read_program(program), run.ram);
+        if (!checkpoints.empty()) checkpoints_from(run, checkpoints);
         return batch(run);
     }
 
@@ -648,6 +884,13 @@ int main(int argc, char** argv) {
 
     run.ram.assign(RAM_BYTES / 4, 0);
     load_program(read_program(program), run.ram);
-    printf("%s\n", simulate(run, fault, m).c_str());
+    if (!checkpoints.empty()) checkpoints_from(run, checkpoints);
+    std::string o;
+    try {
+        o = simulate(run, fault, m);
+    } catch (const hfim_ckpt::BadCheckpoints& e) {
+        usage_error(e.what());  // cannot write --checkpoints-out
+    }
+    printf("%s\n", o.c_str());
     return 0;
 }

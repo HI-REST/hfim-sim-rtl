@@ -4,11 +4,11 @@
 # by HFIM's testbench, which injects one fault into a state element of the
 # design (a flip-flop or a register-file word) at a clock cycle.
 name: hfim-sim-rtl
-version: 0.3.0
+version: 0.4.0
 description: >-
   HFIM's RTL testbench: PicoRV32 (YosysHQ ef203c2, RV32I) verilated with Verilator 5.030;
   bit flips and stuck-at faults on the core's state elements at a clock cycle.
-core: ">=1.19.3,<2"           # 1.19.3 runs it one process per fault; 1.20.0 reads batch: and read_trace:
+core: ">=1.19.3,<2"           # 1.19.3 runs it one process per fault; 1.20.0 reads batch: and read_trace:; 1.21.0 checkpoints:
 backends: [rtl]
 protocol: 1                      # the testbench's JSON contract (PROTOCOL.md)
 # The testbench takes --batch: one process runs fault after fault, read from
@@ -19,6 +19,12 @@ batch: true
 # run never reads (PROTOCOL.md). A core that does not read this key never
 # asks for it.
 read_trace: true
+# The testbench takes --checkpoints-out, --checkpoints and --early-stop: the
+# golden's checkpoints, a fault run started from the last one before its
+# cycle and a bit flip stopped once its state is the golden's again
+# (PROTOCOL.md). A core that does not read this key runs every fault from
+# reset.
+checkpoints: true
 designs: [picorv32]              # the CPU designs this package verilates
 boards: [hfim-rtl-picorv32]      # board.yaml board.name this package simulates
 # No sdk: section: the image carries no compiler. A benchmark builds with the
@@ -35,13 +41,10 @@ archs:
     targets: share/picorv32/targets.json   # under the form's root; "dead": "param" tags (dead.txt)
 runtime:
   docker:
-    image: hfim-sim-rtl:0.3.0
+    image: hfim-sim-rtl:0.4.0
     root: /opt/hfim-rtl
     binary:
       riscv32: /opt/hfim-rtl/bin/hfim-rtl-picorv32
-    prebuilt:
-      ref: ghcr.io/hi-rest/hfim-sim-rtl@sha256:7791d180655d7d25f33614a47b2ef5659f6e70b3aea040b99aafd1d00b058c41
-      platforms: [linux/amd64, linux/arm64]   # amd64 on every host, as hfim-sim-gem5
   native:
     install: install.sh      # Verilator 5.030 from source, then the testbench
     root: ${HFIM_SIM_RTL}

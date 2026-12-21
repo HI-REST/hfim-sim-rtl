@@ -20,7 +20,8 @@ mkdir -p "$WORK" "$PREFIX/bin" "$PREFIX/share/picorv32"
     --top-module picorv32 designs/picorv32/picorv32.v
 python3 scripts/state_elements.py "$WORK/ast.json" picorv32 \
     | python3 scripts/exclude.py designs/picorv32/exclude.txt > "$WORK/state_elements.txt"
-"$VERILATOR" --cc --exe --build -j "${HFIM_RTL_JOBS:-4}" -O2 --vpi --public-flat-rw \
+# --savable: the testbench saves and restores the model (checkpoints, PROTOCOL.md).
+"$VERILATOR" --cc --exe --build -j "${HFIM_RTL_JOBS:-4}" -O2 --vpi --public-flat-rw --savable \
     -Wno-fatal -Wno-lint -Wno-style --top-module picorv32 -Mdir "$WORK/obj" \
     designs/picorv32/picorv32.v "$PWD/tb/tb_picorv32.cpp" -o hfim-rtl-picorv32
 cp "$WORK/obj/hfim-rtl-picorv32" "$PREFIX/bin/"
