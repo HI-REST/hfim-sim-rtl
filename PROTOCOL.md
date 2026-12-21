@@ -14,13 +14,16 @@ With checkpoints (0.4.0, the manifest's `checkpoints: true`) a fault run
 starts from the golden's state at a cycle before the fault, and a bit flip
 can stop early (see [Checkpoints](#checkpoints)). 0.5.0 adds
 `fault.state_equal_at_end` to every fault run's record (see
-[State at the end](#state-at-the-end)) and the openC906 read trace.
+[State at the end](#state-at-the-end)) and the openC906 read trace. 0.6.0
+adds faults in the testbench's RAM and the golden's `sp_min` and RAM read
+trace (see [Memory faults](#memory-faults)).
 
 ## Command line
 
 ```text
 hfim-rtl-picorv32 --program <elf|hex|-> [--max-cycles N] [--init-addr A]
                   [--observe ADDR:SIZE]... [--fault TARGET:BIT:CYCLE:MODEL]
+                  [--fault memory:ADDR:SIZE:BITS:CYCLE:MODEL] [--sp-min] [--ram-trace]
                   [--read-trace] [--checkpoints-out <file|-> [--checkpoint-count N]]
                   [--checkpoints <file|-> [--early-stop M]]
 hfim-rtl-picorv32 --batch --program <elf|hex|-> [--max-cycles N] [--init-addr A]
@@ -36,6 +39,8 @@ hfim-rtl-picorv32 --list-targets <names file>
 | `--init-addr` | the address whose first instruction fetch is reported as `fim_init_cycle` |
 | `--observe` | bytes of RAM read at the end of the run, reported in `observed` |
 | `--fault` | `TARGET`: a state element (`reg_pc`, `cpuregs[10]`); `BIT`: inside its width; `CYCLE`: from 0; `MODEL`: `bitflip`, `stuck0`, `stuck1` |
+| `--fault memory:..` | 0.6.0: a fault in the RAM ([Memory faults](#memory-faults)) |
+| `--sp-min`, `--ram-trace` | 0.6.0, a run without a fault: the lowest sp and the RAM words read ([Memory faults](#memory-faults)) |
 | `--batch` | the faults come on stdin, one per line (no `--fault`) |
 | `--read-trace` | add `read_trace` to the result: the targets the run never reads (0.3.0, the manifest's `read_trace: true`) |
 | `--checkpoints-out` | a run without a fault (the golden) writes its checkpoints there; `-` frames them on stdout (0.4.0) |
@@ -148,6 +153,122 @@ the cut (its data, as everything else is the golden's); a register the
 golden never writes again keeps the fault's value to the end, so the run
 to the end ends `false`, and the cut run reports what it would have.
 
+## Memory faults
+
+0.6.0, the manifest's `memory_faults: true`. A core that does not read the
+key never sends one, and every record of a register fault is the one 0.5.0
+prints, byte for byte. The RAM is the testbench's (PicoRV32: 128 KiB at
+`0x0`; openC906: 64 MiB at `0x80000000`), not the design's: a memory fault is
+a fault in the memory chip, `fault: memory` of QEMU and gem5, with the same
+address, access size and bits (hfim's `docs/manual/fault-targets/memory.md`).
+
+**The fault.** `--fault` (or a batch line) takes a second form, six fields:
+
+```text
+memory:ADDR:SIZE:BITS:CYCLE:MODEL        e.g.  memory:0x80001008:8:3,17:1200:bitflip
+```
+
+| Field | Meaning |
+|---|---|
+| `memory` | the literal word: a memory fault (a state element's line has four fields) |
+| `ADDR` | the address of the access, `0x` hex or decimal; aligned to `SIZE` |
+| `SIZE` | the access, 1, 2, 4 or 8 bytes, inside the RAM |
+| `BITS` | the bits changed, comma separated, each in `0` to `8*SIZE-1` and named once (one bit: `5`; `bit_width` 4: four bits) |
+| `CYCLE`, `MODEL` | as a state element's: `bitflip`, `stuck0`, `stuck1` |
+
+The access is little-endian: bit 0 is the low bit of the byte at `ADDR`,
+bit 8 the low bit of the byte at `ADDR+1`.
+
+**When.** At `CYCLE` the testbench reads the `SIZE` bytes, applies the model
+to each named bit (XOR, clear, set), writes them back and reads them again.
+It does so after the rising edge of `CYCLE` and after the RAM writes that
+edge makes (a store the bus completes at `CYCLE` is in `before`), before the
+slave answers any later read: a read the slave answers at cycle `c` sees
+the fault exactly when `c > CYCLE` (PicoRV32: the bus request sampled before
+the edge of `c`; openC906: the R beat whose handshake is the edge of `c`,
+its data driven after the edge of `c-1`). A bit flip is written once.
+
+**Stuck-at holds to the end.** `stuck0` and `stuck1` are written at `CYCLE`,
+and again after every later write the bus makes into the RAM that covers
+any byte of the access (PicoRV32: a store whose `wstrb` holds one of those
+bytes; openC906: a W beat whose `wstrb` does): right after that write, before
+anything reads it, the named bits are forced to the stuck value. A write
+that covers only bytes of the access without a named bit, or writes the
+stuck value itself, leaves them as they are. No read, at any cycle after
+`CYCLE`, returns another value of a named bit, and the RAM at the end (the
+`observed` bytes, `state_equal_at_end`) holds it. `reapplied` counts the
+writes after which a named bit had to be forced again.
+
+**The record.** `fault` is, for a memory fault:
+
+```json
+"fault": {"target": "memory", "address": "0x2e4", "size": 4, "bits": [3],
+          "cycle": 300, "model": "bitflip", "width": 32, "applied": true,
+          "before": "0x9b", "after": "0x93", "reapplied": 0,
+          "state_equal_at_end": false}
+```
+
+`address` is `ADDR` in hex, `width` is `8*SIZE`, `bits` the named bits in
+the order given, `before` and `after` the access's value (little-endian, hex
+without leading zeros, as a state element's) read before the write and
+after it, at `CYCLE`; `reapplied` (stuck-at) as above. openC906 adds
+`"instret"` after `reapplied`, as for a state element. A fault that never
+landed (the run ended before `CYCLE`) is `{"target": "memory", "address":
+.., "size": .., "bits": .., "cycle": .., "model": .., "width": ..,
+"applied": false, "state_equal_at_end": true}`. HFIM checks `after` against
+the model applied to `before` with the mask of `bits`, as for a register:
+any other value is an infrastructure failure.
+
+**Errors.** A line that is not one of the two forms, a size not 1, 2, 4 or
+8, an address not aligned to its size or whose access is not inside the
+RAM, a bit outside the access or named twice: in batch mode an error line
+(`{"protocol": 1, "error": "memory fault 0x20000:4 is outside the RAM 0x0-0x1ffff", "line": ".."}`)
+and the next line is read; with `--fault`, exit 2.
+
+**Checkpoints and early stop.** A memory fault starts from the last
+checkpoint at or before `CYCLE`, as any fault, and the fault is written on
+the restored RAM. A memory bit flip compares with the golden at the next
+`--early-stop` checkpoints: the RAM is part of the state compared (PicoRV32:
+the whole RAM; openC906: its words that differ from the program, the
+faulty one among them, also in a page the program never wrote), so a flip
+the program has not overwritten is never a cut, and one it has
+overwritten is cut at the next checkpoint where the rest of the state is
+the golden's. A stuck-at is never compared (it goes on writing).
+
+**Golden outputs for memory campaigns.** Two options of a run without a
+fault and without `--checkpoints` (usage error otherwise; they go with
+`--checkpoints-out` and `--read-trace`) add fields to its record, after
+`read_trace`:
+
+- `--sp-min`: `"sp_min": "0x1ff40"`, the lowest value of `x2` (sp) at the
+  end of any cycle from `fim_init_cycle` (the cycle of the first fetch,
+  PicoRV32, or retire, openC906, of `--init-addr`) to the run's end, read
+  through the register file (PicoRV32 `cpuregs[2]`, openC906
+  `x_aq_idu_id_gpr_gated_reg_2.reg_dout`); from cycle 0 without
+  `--init-addr`; `null` when `--init-addr` is given and never reached. For
+  `section: .stack-live` (the window `sp_min` to `__stack_top`).
+- `--ram-trace`: `"ram_trace": {"word": 4, "reads": [[0, 0, 840], [4, 1, 838], ..]}`,
+  for each RAM word the slave ever read, in address order, `[address,
+  first, last]`: the word's address (an integer) and the first and the last
+  cycle a read of it was answered, in the sense above (a fault at `N`
+  reaches no read of the word when `last <= N`). Words are 4 bytes on
+  PicoRV32 (a bus read is one word) and 8 bytes on openC906 (a beat drives
+  a 16-byte line: both its words count as read, whatever lanes the core
+  takes). The `--observe` bytes are read at the end: their words count as
+  read at the run's last cycle. A word not listed is never read: a fault in
+  it is masked at any cycle (its RAM differs at the end, so
+  `state_equal_at_end` is false). Instruction fetches are reads. For the
+  optional never-read pruning of a memory campaign (off by default).
+
+**Caches (openC906).** The template turns on the I-cache and leaves the
+D-cache off (MHCR `0x71`). Data loads and stores go to the RAM, so a fault
+in a data word acts at the next load of it, as on QEMU. Instruction
+fetches go through the I-cache: a fault in code acts only when its line is
+next filled from the RAM (a read in `ram_trace`), so a fault in a loop the
+I-cache already holds can be masked where QEMU, which models no cache,
+executes the faulty instruction. PicoRV32 has no cache: every fetch reads
+the RAM.
+
 ## The target list
 
 `share/picorv32/targets.json`, under the form's root, is what `--list-targets`
@@ -156,9 +277,16 @@ prints, minus `designs/picorv32/exclude.txt`:
 ```json
 {"name": "reg_pc", "width": 32, "kind": "flop"}
 {"name": "irq_mask", "width": 32, "kind": "flop", "dead": "param"}
+{"name": "cpuregs[10]", "width": 32, "kind": "flop", "arch_reg": "x10"}
 ```
 
-`kind` is `flop` or `memory_word`. `"dead": "param"` (0.3.0) marks a target
+The fields are `name`, `width`, `kind`, `arch_reg`, `dead` and `dead_bits`.
+`kind` is `flop` for every target: a flip-flop or a register-file word
+(PicoRV32's `cpuregs[N]`, which 0.5.0 listed as `memory_word`); `memory` is
+kept for a whole memory of the design (a later version). The list, its order
+and its widths are those of 0.5.0. `"arch_reg": "xN"` (0.6.0 on PicoRV32, as
+openC906) names the integer register a target is
+(`designs/picorv32/arch_regs.txt`: `cpuregs[N]` is `xN`, x1 to x31). `"dead": "param"` (0.3.0) marks a target
 no output the testbench reads depends on, with this build's parameters and
 port ties (`designs/picorv32/dead.txt`, from Yosys); `"dead_bits": [..]`
 would name the dead bits of a target only partly dead (none in this build).
