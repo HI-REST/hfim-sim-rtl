@@ -17,31 +17,48 @@ HFIM's [RTL backend](https://github.com/HI-REST/hfim/blob/main/docs/backends/rtl
 
 ## Install
 
-From the directory that holds this checkout:
-
 ```sh
-hfim sim install rtl --path hfim-sim-rtl
+hfim sim install rtl            # the newest release
+hfim sim install rtl@0.7.0      # one version
 ```
 
-It runs `build.sh` (a `docker build`, about three minutes with 8 jobs and no
-Docker cache, 0.4.1, local: most of it is openC906) and registers the manifest. To build the image alone, run
-`./build.sh` here.
+In a campaign repository `hfim setup` installs the version its template
+pins. The install clones the release's tag and registers its manifest. In
+the docker form it downloads the image the manifest names
+(`runtime.docker.prebuilt`, pinned by digest) as `hfim-sim-rtl:<version>`;
+`--from-source` builds it instead.
 
-With `HFIM_RUNTIME=native` (a Server account sets it) the same command builds
-the native form instead: `install.sh` clones Verilator 5.030 (the release in
-the image), builds it into `<prefix>/verilator` and the testbenches with it, with 8 jobs
+With `HFIM_RUNTIME=native` (a Server account sets it) the install builds the
+native form: `install.sh` clones Verilator 5.030 (the release in the image),
+builds it into `<prefix>/verilator` and the testbenches with it. With 8 jobs
 once Verilator is built: PicoRV32 16 s (0.4.0), openC906 105 s (0.6.0 and
-0.7.0); local, plus Verilator itself (about 70 s, local). It needs no root, only git, g++, make, autoconf, flex,
-bison, perl, patch and python3. `hfim` chooses the prefix
-(`$HFIM_HOME/sim/hfim-sim-rtl/<version>`, or the server's simulator root) and
-writes it into the registered manifest. By hand:
-
-```sh
-HFIM_SIM_RTL=$HOME/hfim-sim-rtl-native ./install.sh
-```
+0.7.0); Verilator itself about 70 s; all local. It needs no root, only git,
+g++, make, autoconf, flex, bison, perl, patch and python3. `hfim` chooses
+the prefix (`$HFIM_HOME/sim/hfim-sim-rtl/<version>`, or the server's
+simulator root) and writes it into the registered manifest.
 
 Both forms build with `scripts/build_design.sh`, so the native install holds the
 same files as the image under its prefix, and the same `targets.json`.
+
+## Working on the testbench
+
+To change the testbench, add a design, or install on a machine without
+access to GitHub, build a checkout. From the directory that holds it:
+
+```sh
+hfim sim install --path hfim-sim-rtl
+```
+
+A checkout is always built, never downloaded: in the docker form `build.sh`
+(a `docker build`, about three minutes with 8 jobs and no Docker cache, 0.4.1,
+local: most of it is openC906), which also tags the image
+`hfim-sim-rtl:latest`; with `HFIM_RUNTIME=native`, `install.sh`. To build the
+image or the native form alone:
+
+```sh
+./build.sh
+HFIM_SIM_RTL=$HOME/hfim-sim-rtl-native ./install.sh
+```
 
 ## What the image holds
 
