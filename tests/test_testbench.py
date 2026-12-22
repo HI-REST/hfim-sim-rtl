@@ -718,3 +718,24 @@ def test_c906_a_pending_victim_is_observed():
         assert chk["stored"]["bytes"] == chk["stored"]["equal"] and chk["valid"] == chk["equal"]
         seen += g["observed_pending"]["victim"]
     assert seen >= 4
+
+
+@pytest.mark.parametrize("name, result", [("mmult", 0x80000a88), ("ways", 0x8000b000)])
+def test_c906_the_checks_hold_with_the_boot_firmwares_mhint(name, result):
+    """MHCR 0x7f with MHINT 0x610c, as Sophgo's FSBL and T-Head's smart_run
+    write it: I-cache prefetch (IPLD) on, so the I-cache also fills lines
+    with AXI ID 1 (aq_ifu_icache.v:1362); D-cache prefetch (DPLD) and AMR,
+    whose fills go through the line fill buffer as any refill. Every I-cache
+    line equals its last fill (refill or prefetch), every D-cache line and
+    stored byte checks, and the result is the expected one."""
+    _, size, want, extra, _ = EXPECT[name]
+    cmd = [str(Path(PREFIX) / "bin" / "hfim-rtl-c906"), "--program", str(PROGS / f"{name}_mhcr7f_mhint610c.elf"),
+           "--max-cycles", "3000000", "--init-addr", "0x80000046", "--observe", f"{hex(result)}:{size}"]
+    for a in extra:
+        cmd += ["--observe", f"{a}:64"]
+    g = rec(cmd, "--cache-trace", "--mhcr-trace")
+    assert (g["status"], g["exit_code"], g["mhcr"]["de_window"]) == ("completed", 0, "on")
+    assert g["observed"] == {hex(result): want, **extra}
+    ic, dc = g["cache_trace"]["l1i"]["check"], g["cache_trace"]["l1d"]["check"]
+    assert ic["valid"] == ic["equal"] > 6  # more lines than without prefetch (6 on mmult)
+    assert dc["valid"] == dc["equal"] and dc["stored"]["bytes"] == dc["stored"]["equal"]
