@@ -17,7 +17,10 @@ description: >-
 # list as a whole, so it would run a riscv64 (openC906) campaign on PicoRV32:
 # the package names 1.21.0, the first core that picks the design by arch.
 # (0.4.0 named >=1.19.3; those cores keep 0.3.0 and 0.4.0.)
-core: ">=1.21.0,<2"           # 1.21.0 reads batch:, read_trace:, checkpoints: and picks the design by the campaign's arch
+# 0.7.0 lists openC906's memories in targets.json (kind memory): a core
+# before 1.24.0 reads them as flip-flops and draws them in target_elements:
+# [all], so 0.7.0 names 1.24.0; older cores keep 0.6.0.
+core: ">=1.24.0,<2"           # 1.24.0 leaves kind memory out of the flop draw and reads cache_trace
 backends: [rtl]
 protocol: 1                      # the testbench's JSON contract (PROTOCOL.md)
 # The testbench takes --batch: one process runs fault after fault, read from
