@@ -479,8 +479,11 @@ Every option above means the same; what differs:
   NOTICE.md): physical `0x0` to `0x7fffffff` strong order, not cacheable,
   not bufferable (flags `10011`, as upstream's region 1), and from
   `0x80000000` up upstream's map unchanged. So with the D-cache on, a store
-  to the exit device or the UART goes to the bus in program order and a
-  read of the UART is one beat, never a line fill. The patch changes the
+  to the exit device or the UART goes to the bus, never into a line, and a
+  read of the UART is one beat, never a line fill. It does not wait for
+  older stores to RAM: one that misses and waits for its line's fill can
+  still be in the store buffer when the exit store ends the run (`observed`
+  covers it, [D-cache and MHCR](#d-cache-and-mhcr-openc906)). The patch changes the
   timing of the device accesses with the D-cache off too: every openC906
   record of 0.8.0 can differ from 0.7.0's in `cycles` (and what follows
   from it), e.g. `tests/sum_riscv64.elf` ends at 1699 instead of 1702.
@@ -689,16 +692,48 @@ judges from it whether a campaign's D-cache is on, instead of assuming the
 template's start.S.
 
 **Reading the result through the D-cache.** The `observed` bytes are what a
-load of the core would read at the end of the run: when DE is 1 at the end,
-a byte whose line is valid in the D-cache (the line's valid bit set and its
-tag the byte's address bits 39:12) comes from the line, dirty or clean;
-any other byte, and every byte when DE is 0 at the end, comes from the RAM.
+load of the core would read at the end of the run, once the core's pending
+writes are done:
+
+- *Pending writes.* The exit store is strongly ordered but does not wait
+  for older stores to RAM: a store that misses (with write-allocate it
+  waits for its line's fill, which may wait for a dirty victim's
+  write-back) can still be in the store buffer when the exit store reaches
+  the bus and ends the run. So at the end, when a store buffer entry
+  (`x_aq_lsu_stb.x_aq_lsu_stb_entry_<0-3>.stb_cur_state`) or the victim
+  buffer (`x_aq_lsu_vb.vb_cur_state`) is not idle or the slave still holds
+  a write, the testbench saves the model, clocks it on (the slave
+  answering, a stuck-at still forced, nothing else written) until they are
+  idle and no write is held, at most 10,000 cycles, reads `observed` (and
+  the golden's line checks) there and restores the model. An entry waiting
+  on the bus for the response to a store outside the RAM (the exit store
+  itself) counts as idle. The instructions after the exit store run in
+  those cycles; in the golden that is `fim_exit`'s loop, which stores
+  nothing. Everything else in the record is the end's, as before: `status`,
+  `exit_code`, `cycles`, `uart`, `axi_beats`, `bus_errors`, `instret`,
+  `state_equal_at_end` (the state at the end) and checkpoints. Measured:
+  `tests/c906/evict_mhcr7f.elf` (the last of eight stores misses into a
+  cache full of dirty lines) needs 11 cycles and its last word is
+  observed; the other test programs need none.
+- *The lookup*, as the RTL's (`aq_lsu_dc.v`): when DE is 1 at the end, the
+  load looks up the four ways of the group its address bit 12 picks
+  (`:1213`; in M-mode the virtual index is the physical address, so a
+  line of a group always has that bit) and ORs the data of every way of
+  that group whose valid bit is set and whose tag is the address bits
+  39:12 (`:1936-1939`). With no hit there and one in the other group (an
+  alias, `:1220-1224`, which only a fault in a tag makes in M-mode) the
+  line is moved: the refill takes the alias line's data from the victim
+  buffer (`aq_lsu_vb.v`, `VB_ALIAS_REQ`/`VB_ALIAS_WFC`), so the byte is the
+  OR of the other group's hits. Otherwise, and for every byte when DE is 0
+  at the end, it comes from the RAM. Measured against the RTL's own loads
+  (written to the UART) after a tag fault: `tests/c906/alias.c` (an alias
+  hit: the moved line's byte) and `alias2.c` (both groups hit: the own
+  group's).
+
 A program needs no cache clean before `fim_exit`, and with the D-cache off
-`observed` is the RAM as before. (Two valid ways with the same tag, which
-only a fault in a tag makes, read the lowest way.) The same holds for every
-record: a fault run, a run cut by early stop (the golden's end, read from
-the golden's model at its end, as the run to the end reads it) and the
-golden. `state_equal_at_end` and early stop compare the whole state, the
+`observed` is the RAM as before. The same holds for every record: a fault
+run, a run cut by early stop (the golden's end: the golden's model and
+testbench state at its end, drained the same way) and the golden. `state_equal_at_end` and early stop compare the whole state, the
 cache arrays included, as before; the RAM trace counts the `--observe`
 words as read at the end, as before. There is no `mmio_result` on openC906.
 
@@ -713,7 +748,7 @@ fields the I-cache has, with the same meaning, and two more:
         "dirty": {"set_shift": 0, "memories": [..4 names..], "ways": [[0, 0], .., [3, 64], ..]},
         "dirty_events": [[1130, 72, 1], [1163, 73, 1]],
         "check": {"valid": 4, "clean": 2, "dirty": 2, "equal": 4,
-                  "stored": {"bytes": 20, "equal": 20}}}
+                  "stored": {"bytes": 20, "equal": 20}, "drain": 0}}
 ```
 
 (`tests/c906/sum_mhcr7f.elf`. Measured on the package's test programs with
@@ -755,7 +790,10 @@ bytes; with `0x71` no line and every stored byte equal in the RAM.)
   counts the lines that hold exactly that, all 64 bytes. `stored` is the
   proof of the reading above: every RAM byte the core stored, read at the
   end as `observed` reads it (`bytes`), against the last store to it
-  (`equal`).
+  (`equal`); the stores the drain completes count. `drain` is the cycles
+  the end was clocked on (0: nothing pending; `null`: still pending after
+  10,000, read then). The line checks are of the drained state; `events`
+  and `dirty_events` end at the run's end.
 
 **A fault in a D-cache data word.** Its record has `cache_line`, as an
 I-cache word's, after `instret`, with the bit of the byte the word holds and
