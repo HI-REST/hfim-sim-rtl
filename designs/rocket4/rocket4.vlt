@@ -1,0 +1,75 @@
+`verilator_config
+// SPDX-FileCopyrightText: 2026 HI-REST and the HFIM contributors
+// SPDX-License-Identifier: MIT
+//
+// What tb/tb_rocket4.cpp reads and writes in the model: everything else is
+// optimised as if the testbench saw nothing of it.
+//
+// The fault targets: the four integer register files (one module, four
+// instances; xN is Memory[31 - N]).
+public_flat_rw -module "rf_31x64" -var "Memory"
+// Read only. Each core: its write-back stage (retirement, traps, the PC)
+// and mtvec (a trap before the program has a handler).
+public_flat_rd -module "Rocket" -var "wb_valid"
+public_flat_rd -module "Rocket" -var "wb_xcpt"
+public_flat_rd -module "Rocket" -var "wb_reg_pc"
+public_flat_rd -module "Rocket" -var "wb_reg_valid"
+public_flat_rd -module "CSRFile" -var "reg_mtvec"
+// The trap cause as the CSR file takes it (an exception of the D-cache has
+// none in wb_reg_cause).
+public_flat_rd -module "CSRFile" -var "io_cause"
+// Each D-cache: its tag and data arrays, the stores not yet in the data
+// array (pstore1, pstore2), the store drain and the release state (the
+// coherent `observed` and --dcache-check).
+public_flat_rd -module "rockettile_dcache_tag_array_64x176" -var "Memory"
+public_flat_rd -module "rockettile_dcache_data_arrays_0_512x512" -var "Memory"
+public_flat_rd -module "DCache" -var "release_state"
+public_flat_rd -module "DCache" -var "probe_bits_address"
+public_flat_rd -module "DCache" -var "pstore1_held"
+public_flat_rd -module "DCache" -var "pstore1_addr"
+public_flat_rd -module "DCache" -var "pstore1_data"
+public_flat_rd -module "DCache" -var "pstore1_mask"
+public_flat_rd -module "DCache" -var "pstore2_valid"
+public_flat_rd -module "DCache" -var "pstore2_addr"
+public_flat_rd -module "DCache" -var "pstore2_storegen_mask"
+public_flat_rd -module "DCache" -var "pstore2_storegen_data_r"
+public_flat_rd -module "DCache" -var "pstore2_storegen_data_r_1"
+public_flat_rd -module "DCache" -var "pstore2_storegen_data_r_2"
+public_flat_rd -module "DCache" -var "pstore2_storegen_data_r_3"
+public_flat_rd -module "DCache" -var "pstore2_storegen_data_r_4"
+public_flat_rd -module "DCache" -var "pstore2_storegen_data_r_5"
+public_flat_rd -module "DCache" -var "pstore2_storegen_data_r_6"
+public_flat_rd -module "DCache" -var "pstore2_storegen_data_r_7"
+public_flat_rd -module "DCache" -var "pstore_drain"
+public_flat_rd -module "DCache" -var "dataArb_io_in_0_bits_wdata"
+public_flat_rd -module "DCache" -var "dataArb_io_in_0_bits_eccMask"
+// Each tile's TileLink A channel: which core put to the exit device.
+public_flat_rd -module "TilePRCIDomain" -var "auto_tl_master_clock_xing_out_a_valid"
+public_flat_rd -module "TilePRCIDomain" -var "auto_tl_master_clock_xing_out_a_ready"
+public_flat_rd -module "TilePRCIDomain" -var "auto_tl_master_clock_xing_out_a_bits_address"
+public_flat_rd -module "TilePRCIDomain" -var "auto_tl_master_clock_xing_out_a_bits_opcode"
+// The broadcast hub's trackers: a line on its way between a core and the DRAM.
+public_flat_rd -module "TLBroadcastTracker" -var "got_e"
+public_flat_rd -module "TLBroadcastTracker" -var "sent_d"
+public_flat_rd -module "TLBroadcastTracker" -var "address"
+public_flat_rd -module "TLBroadcastTracker_1" -var "got_e"
+public_flat_rd -module "TLBroadcastTracker_1" -var "sent_d"
+public_flat_rd -module "TLBroadcastTracker_1" -var "address"
+public_flat_rd -module "TLBroadcastTracker_2" -var "got_e"
+public_flat_rd -module "TLBroadcastTracker_2" -var "sent_d"
+public_flat_rd -module "TLBroadcastTracker_2" -var "address"
+public_flat_rd -module "TLBroadcastTracker_3" -var "got_e"
+public_flat_rd -module "TLBroadcastTracker_3" -var "sent_d"
+public_flat_rd -module "TLBroadcastTracker_3" -var "address"
+// The DRAM (written with the program before reset, hashed from its write
+// port) and the MMIO memory (UART, exit device; LSR written).
+public_flat_rw -module "mem_33554432x64" -var "Memory"
+public_flat_rd -module "mem_33554432x64" -var "W0_en"
+public_flat_rd -module "mem_33554432x64" -var "W0_addr"
+public_flat_rd -module "mem_33554432x64" -var "W0_data"
+public_flat_rd -module "mem_33554432x64" -var "W0_mask"
+public_flat_rw -module "mem_512x64" -var "Memory"
+public_flat_rd -module "mem_512x64" -var "W0_en"
+public_flat_rd -module "mem_512x64" -var "W0_addr"
+public_flat_rd -module "mem_512x64" -var "W0_data"
+public_flat_rd -module "mem_512x64" -var "W0_mask"
