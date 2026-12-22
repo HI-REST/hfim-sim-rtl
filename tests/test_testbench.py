@@ -394,7 +394,7 @@ def test_c906_cache_trace_follows_every_line_and_checks_the_layout():
     assert len(ic["layout"]["memories"]) == 16 and [len(w) for w in ic["layout"]["ways"]] == [64, 64]
     assert (ic["layout"]["word_bits"], ic["dirty"], ic["dirty_events"]) == (8, None, [])
     assert (dc["sets"], dc["ways"], dc["events"], dc["dirty_events"]) == (64, 8, [], [])
-    assert dc["check"] == {"valid": 0, "clean": 0, "dirty": 0, "equal": 0, "stored": dc["check"]["stored"], "drain": 0}
+    assert dc["check"] == {"valid": 0, "clean": 0, "dirty": 0, "equal": 0, "stored": dc["check"]["stored"]}
     assert dc["check"]["stored"]["bytes"] == dc["check"]["stored"]["equal"] > 0
     assert {k: v for k, v in g.items() if k != "cache_trace"} == rec(C906)
     for opt in (["--fault", IDATA.format(0, 0) + "[11]:2:1300:bitflip"], ["--batch"]):
@@ -611,11 +611,11 @@ def test_c906_a_store_still_in_the_store_buffer_at_the_end_is_observed(tmp_path)
     """evict.c: the last of eight stores misses in a D-cache full of dirty
     lines and waits for a victim's write-back and its fill; the strongly
     ordered exit store reaches the bus first and ends the run. `observed`
-    is read once the store buffer and the victim buffer are idle (the model
-    clocked on past the end, then put back): every store is there, the
-    stored check counts it, and the record's end (cycles, status, UART) is
-    the run's. With the D-cache off nothing is pending. A fault run is
-    judged the same way, also when early stop cuts it."""
+    lays the writes pending at the end (that store, older than the exit
+    store) over the end's caches and RAM: every store is there, the record
+    says so (`observed_pending`) and the stored check counts it. With the
+    D-cache off nothing is applied. A fault run is judged the same way, and
+    a cut one reports the golden's."""
     obs = [(0x80001000 + 4096 * k, 8) for k in range(8)]
     want = {hex(a): (0x1111111111111111 * (k + 1)).to_bytes(8, "little").hex() for k, (a, n) in enumerate(obs)}
     for mhcr in ("7f", "71"):
@@ -627,7 +627,8 @@ def test_c906_a_store_still_in_the_store_buffer_at_the_end_is_observed(tmp_path)
         assert (g["status"], g["exit_code"], g["observed"]) == ("completed", 0, want)
         chk = g["cache_trace"]["l1d"]["check"]
         assert chk["stored"]["bytes"] == chk["stored"]["equal"] and chk["valid"] == chk["equal"]
-        assert (chk["drain"] > 0) == (mhcr == "7f")
+        pend = g.get("observed_pending")
+        assert pend == ({"stores": 1, "victim": False, "unready": 0, "unordered": 0} if mhcr == "7f" else None)
         assert {k: v for k, v in g.items() if k != "cache_trace"} == rec(cmd)
     cmd7 = cmd[:2] + [str(PROGS / "evict_mhcr7f.elf")] + cmd[3:]
     g = rec(cmd7)
@@ -669,3 +670,51 @@ def test_c906_observed_reads_as_the_rtl_loads_after_a_tag_fault(name, loads):
     assert (full["status"], full["uart"], before["status"]) == ("completed", loads, "timeout")
     x, a = (format(ord(c), "02x") for c in loads)
     assert before["observed"] == {"0x80100010": a, "0x80101010": x}
+
+
+
+def c906_cmd(name, *observe, cycles=300000):
+    cmd = [str(Path(PREFIX) / "bin" / "hfim-rtl-c906"), "--program", str(PROGS / name), "--max-cycles", str(cycles),
+           "--init-addr", "0x8000003c"]
+    for a, n in observe:
+        cmd += ["--observe", f"{hex(a)}:{n}"]
+    return cmd
+
+
+@pytest.mark.parametrize("mhcr", ["71", "7f"])
+def test_c906_observed_holds_nothing_stored_after_the_exit(mhcr):
+    """postexit.c: result = 0x600d, the exit store, then result = 0xbad and
+    16 words of `other`, as a fault that skips fim_exit's loop would run.
+    The run ends at the exit store's write beat; the younger stores (0xbad
+    is still in the store buffer then) are not applied: `observed` is
+    0x600d and `other` untouched, with the D-cache on or off. With it off
+    `observed` is the RAM at the end (no pending write is ever applied)."""
+    g = rec(c906_cmd(f"postexit_mhcr{mhcr}.elf", (0x80000220, 4), (0x800001e0, 64)), "--cache-trace")
+    assert g["status"] == "completed"
+    assert g["observed"] == {"0x80000220": (0x600d).to_bytes(4, "little").hex(), "0x800001e0": "00" * 64}
+    assert "observed_pending" not in g
+
+
+def test_c906_a_timeout_reads_observed_at_its_cycle():
+    """hang.c counts `result` forever: a run cut by --max-cycles reads it at
+    that cycle (nothing clocked past it), and its stored check (the stores
+    the core completed, and those pending then) is all equal."""
+    for mhcr in ("71", "7f"):
+        for n in (3000, 3001, 3002):
+            g = rec(c906_cmd(f"hang_mhcr{mhcr}.elf", (0x800001b0, 8), cycles=n), "--cache-trace")
+            chk = g["cache_trace"]["l1d"]["check"]
+            assert (g["status"], g["cycles"]) == ("timeout", n)
+            assert chk["stored"]["bytes"] == chk["stored"]["equal"]
+
+
+def test_c906_a_pending_victim_is_observed():
+    """evict.c stopped by a timeout while a dirty victim waits in the victim
+    buffer to be written back (its line already out of the cache): its 64
+    bytes are what a load reads; every stored byte reads back as stored."""
+    seen = 0
+    for n in (24320, 24344, 24380, 24428, 24452):
+        g = rec(c906_cmd("evict_mhcr7f.elf", cycles=n), "--cache-trace")
+        chk = g["cache_trace"]["l1d"]["check"]
+        assert chk["stored"]["bytes"] == chk["stored"]["equal"] and chk["valid"] == chk["equal"]
+        seen += g["observed_pending"]["victim"]
+    assert seen >= 4

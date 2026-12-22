@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 HI-REST and the HFIM contributors
 # SPDX-License-Identifier: MIT
 #
-# Build the openC906 test programs: sum, uart, mmult, ways, alias, alias2 and evict, each with MHCR 0x71
+# Build the openC906 test programs: sum, uart, mmult, ways, alias, alias2, evict, postexit and hang, each with MHCR 0x71
 # (D-cache off) and 0x7f (D-cache on), into <name>_mhcr<71|7f>.elf here.
 # hfim-sdk 1.6.0 (its build.sh, riscv64-unknown-elf-gcc on the host), the C906
 # template's link.ld and start.S with the MHCR value substituted, -O1.
@@ -17,7 +17,7 @@ for m in 71 7f; do
     mkdir -p "$WORK/start_$m"
     sed "s/li t0, MHCR/li t0, 0x$m/" "$HERE/start.S" > "$WORK/start_$m/start.S"
     cp "$HERE/link.ld" "$WORK/start_$m/"
-    for p in sum uart mmult ways alias alias2 evict; do
+    for p in sum uart mmult ways alias alias2 evict postexit hang; do
         b="$WORK/${p}_$m"
         mkdir -p "$b"
         cp "$HERE/$p.c" "$b/main.c"
