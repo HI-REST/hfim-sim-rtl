@@ -70,6 +70,8 @@ The native form has the same files under its prefix instead of `/opt/hfim-rtl`.
 - `/opt/hfim-rtl/share/picorv32/targets.json`: the fault targets, and `SHA256SUMS` with its hash and the design's.
 - `/opt/hfim-rtl/bin/hfim-rtl-c906`: the openC906 testbench (`tb/tb_c906.cpp`).
 - `/opt/hfim-rtl/share/c906/targets.json`: its targets, and `SHA256SUMS`, the file list, the patch and openC906's licence.
+- `/opt/hfim-rtl/bin/hfim-rtl-rocket4`: the rocket4 testbench (`tb/tb_rocket4.cpp`, 0.9.0).
+- `/opt/hfim-rtl/share/rocket4/targets.json`: its 124 targets (x1 to x31 of each core), `SHA256SUMS`, the generated Verilog's `verilog.sha256` and the three licences.
 
 The targets are the variables the design assigns with a non-blocking assignment, from
 Verilator's own AST (`scripts/state_elements.py`), minus the simulation-only registers in
@@ -174,6 +176,13 @@ or a trap before the core has a handler, and `observed` is read coherently
 (the D-cache that holds the line Dirty, else the DRAM). `tests/rocket4/`
 holds the map test, a one-cycle flip, and zephyr_pi built for rocket4 with
 its overlay (`tests/rocket4/zephyr/`).
+
+Measured (0.9.0, native, Xeon Gold 5416S, load 58-65 from other users'
+jobs): the rocket4 build 57-63 s of Verilator walltime at 6 jobs, a
+4,585,304-byte testbench; the zephyr_pi golden 6,107,119 cycles in 309 s
+(19.8k cycles/s; 48.7k at load 2 in the study), 531 MB resident (the DRAM
+array and the program's image); with `--checkpoints-out`, 437 s and a
+15.3 MB file of 47 checkpoints. Native and docker print the same record.
 
 ## Try the testbench
 
