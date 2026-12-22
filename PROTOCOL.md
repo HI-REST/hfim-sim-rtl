@@ -483,7 +483,7 @@ Every option above means the same; what differs:
   read of the UART is one beat, never a line fill. It does not wait for
   older stores to RAM: one that misses and waits for its line's fill can
   still be in the store buffer when the exit store ends the run (`observed`
-  covers it, [D-cache and MHCR](#d-cache-and-mhcr-openc906)). The patch changes the
+  lays it on, [D-cache and MHCR](#d-cache-and-mhcr-openc906)). The patch changes the
   timing of the device accesses with the D-cache off too: every openC906
   record of 0.8.0 can differ from 0.7.0's in `cycles` (and what follows
   from it), e.g. `tests/sum_riscv64.elf` ends at 1699 instead of 1702.
@@ -695,26 +695,51 @@ template's start.S.
 load of the core would read at the end of the run, once the core's pending
 writes are done:
 
-- *Pending writes.* The exit store is strongly ordered but does not wait
-  for older stores to RAM: a store that misses (with write-allocate it
-  waits for its line's fill, which may wait for a dirty victim's
-  write-back) can still be in the store buffer when the exit store reaches
-  the bus and ends the run. So at the end, when a store buffer entry
-  (`x_aq_lsu_stb.x_aq_lsu_stb_entry_<0-3>.stb_cur_state`) or the victim
-  buffer (`x_aq_lsu_vb.vb_cur_state`) is not idle or the slave still holds
-  a write, the testbench saves the model, clocks it on (the slave
-  answering, a stuck-at still forced, nothing else written) until they are
-  idle and no write is held, at most 10,000 cycles, reads `observed` (and
-  the golden's line checks) there and restores the model. An entry waiting
-  on the bus for the response to a store outside the RAM (the exit store
-  itself) counts as idle. The instructions after the exit store run in
-  those cycles; in the golden that is `fim_exit`'s loop, which stores
-  nothing. Everything else in the record is the end's, as before: `status`,
-  `exit_code`, `cycles`, `uart`, `axi_beats`, `bus_errors`, `instret`,
-  `state_equal_at_end` (the state at the end) and checkpoints. Measured:
-  `tests/c906/evict_mhcr7f.elf` (the last of eight stores misses into a
-  cache full of dirty lines) needs 11 cycles and its last word is
-  observed; the other test programs need none.
+- *Pending writes*, with the D-cache on (DE 1 at the end). The exit store
+  is strongly ordered but does not wait for older stores to RAM: a store
+  that misses (with write-allocate it waits for its line's fill, which
+  may wait for a dirty victim's write-back) can still be in the store
+  buffer, and the victim in the victim buffer, when the exit store's beat
+  ends the run. So `observed` is the end's caches and RAM (as below) with
+  the writes pending at the end laid on top, in order, and nothing the
+  core does after the end (the model is not clocked past it; a store
+  younger than the exit store never counts):
+  1. the victim buffer's line, when it holds all of it and has not written
+     it (`x_aq_lsu_vb.vb_cur_state` `VB_BUS_REQ` or `VB_BUS_WFC`;
+     `vb_addr`, `vb_data0` to `vb_data3`);
+  2. the store buffer entries (`x_aq_lsu_stb.x_aq_lsu_stb_entry_<0-3>`)
+     still busy with a store to the RAM that are older than the exit store,
+     oldest first (`stb_entry_age`), each its 8-byte word's strobed bytes
+     (`stb_entry_pa`, `stb_entry_data`, `stb_entry_bytes_vld`). The
+     testbench follows the order over the run: the entries busy when the
+     exit store entered the buffer, each dropped as it goes idle (an idle
+     entry's age bits go stale: its clock is gated). A run that ended
+     otherwise (timeout, trap) takes every busy store entry.
+
+  An entry whose data is not ready (`stb_entry_src2_depd`, it waits for a
+  forwarded result) is not applied. With the D-cache off nothing is
+  applied: `observed` is the RAM at the end, as 0.7.0 reads it (0.8.0's
+  sysmap makes the exit store strongly ordered, so a program that stores
+  after it, `tests/c906/postexit.c`, ends earlier than on 0.7.0, before
+  those stores reach the RAM). A record with anything pending says so,
+  after `observed`:
+
+  ```json
+  "observed_pending": {"stores": 1, "victim": false, "unready": 0, "unordered": 0}
+  ```
+
+  `stores` and `victim` the writes applied, `unready` the entries not
+  applied for want of data, `unordered` the busy entries not applied
+  because the exit store entered the buffer before the run's first
+  testbench cycle (a run restored from a checkpoint taken in between) so
+  their order to it is unknown. Absent: nothing pending, `observed` is the
+  end's caches and RAM. Every other field is the end's. Measured:
+  `tests/c906/evict_mhcr7f.elf` has its last store pending at the end
+  (`"stores": 1`, observed); stopped by timeouts during its write-backs
+  (`--max-cycles` 24320 to 24456), the victim buffer's line pending
+  (`"victim": true`) and every stored byte equal; `postexit` gives
+  0x600d, not the 0xbad stored after the exit; the other test programs
+  have nothing pending.
 - *The lookup*, as the RTL's (`aq_lsu_dc.v`): when DE is 1 at the end, the
   load looks up the four ways of the group its address bit 12 picks
   (`:1213`; in M-mode the virtual index is the physical address, so a
@@ -733,7 +758,8 @@ writes are done:
 A program needs no cache clean before `fim_exit`, and with the D-cache off
 `observed` is the RAM as before. The same holds for every record: a fault
 run, a run cut by early stop (the golden's end: the golden's model and
-testbench state at its end, drained the same way) and the golden. `state_equal_at_end` and early stop compare the whole state, the
+testbench state at its end: the golden's `observed` and `observed_pending`,
+which the checkpoint file holds) and the golden. `state_equal_at_end` and early stop compare the whole state, the
 cache arrays included, as before; the RAM trace counts the `--observe`
 words as read at the end, as before. There is no `mmio_result` on openC906.
 
@@ -748,7 +774,7 @@ fields the I-cache has, with the same meaning, and two more:
         "dirty": {"set_shift": 0, "memories": [..4 names..], "ways": [[0, 0], .., [3, 64], ..]},
         "dirty_events": [[1130, 72, 1], [1163, 73, 1]],
         "check": {"valid": 4, "clean": 2, "dirty": 2, "equal": 4,
-                  "stored": {"bytes": 20, "equal": 20}, "drain": 0}}
+                  "stored": {"bytes": 20, "equal": 20}}}
 ```
 
 (`tests/c906/sum_mhcr7f.elf`. Measured on the package's test programs with
@@ -790,10 +816,7 @@ bytes; with `0x71` no line and every stored byte equal in the RAM.)
   counts the lines that hold exactly that, all 64 bytes. `stored` is the
   proof of the reading above: every RAM byte the core stored, read at the
   end as `observed` reads it (`bytes`), against the last store to it
-  (`equal`); the stores the drain completes count. `drain` is the cycles
-  the end was clocked on (0: nothing pending; `null`: still pending after
-  10,000, read then). The line checks are of the drained state; `events`
-  and `dirty_events` end at the run's end.
+  (`equal`), the pending stores counted.
 
 **A fault in a D-cache data word.** Its record has `cache_line`, as an
 I-cache word's, after `instret`, with the bit of the byte the word holds and

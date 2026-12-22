@@ -278,10 +278,9 @@ in the program:
   (dirty or clean), else from the RAM, also for a run early stop cuts (the
   golden's model at its end). A store still in the store buffer when the
   exit store ends the run (a miss waiting for a fill behind a victim's
-  write-back: `tests/c906/evict.c`) is counted: the testbench clocks a copy
-  of the end on until the store and victim buffers are idle (11 cycles
-  there, none for the other programs), reads `observed` there and puts the
-  model back, so `cycles`, the status and the UART are the end's;
+  write-back: `tests/c906/evict.c`) is laid on top, with a victim line
+  not yet written back, and nothing younger than the exit store
+  (`tests/c906/postexit.c`); the record says so in `observed_pending`;
 - the golden's `--cache-trace` gives the D-cache's layout (each bit of a line
   in its 256 one-bit RAMs, the dirty bits) and checks it: a clean line
   against the RAM, a dirty one against the core's stores (the store
@@ -292,8 +291,8 @@ in the program:
   template.
 
 `tests/c906/` has `sum`, `uart`, `mmult`, `ways` (ten lines of one set, five
-in each 4-way group: all 8 ways and two evictions), `evict`, `alias` and
-`alias2` built with MHCR `0x71` and `0x7f`
+in each 4-way group: all 8 ways and two evictions), `evict`, `alias`,
+`alias2`, `postexit` and `hang` built with MHCR `0x71` and `0x7f`
 (`tests/c906/build.sh <hfim-sdk>`): with both, the result is the expected
 one, the UART whole and every check all equal (`ways` with `0x7f`: 512
 lines, 505 dirty, 41,004 stored bytes). A flip in the dirty line that holds
