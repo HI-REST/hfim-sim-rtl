@@ -4,9 +4,11 @@
 
     HFIM_SIM_RTL=<prefix> python3 -m pytest tests/test_rocket4.py
 
-`rocket4/map.elf` and `rocket4/next_read.elf` are bare-metal programs
-(rocket4/build.sh): the map test (every core puts a value of its own in each
-of x1..x31, waits, stores them) and a flip that lasts one cycle.
+`rocket4/map.elf`, `next_read.elf`, `long.elf` and `evict.elf` are bare-metal
+programs (rocket4/build.sh): the map test (every core puts a value of its own
+in each of x1..x31, waits, stores them), a flip that lasts one cycle, a run
+long enough for checkpoints past 0 (early stop), and a dirty line evicted
+while a run may end.
 `rocket4/zephyr_pi.elf` is the PolarFire Zephyr template's zephyr_pi
 (d97489a, source unchanged) built for rocket4 with rocket4/zephyr/ (its
 devicetree overlay and conf); its golden takes about 2 minutes, and the
@@ -238,6 +240,113 @@ def test_map_faults_are_the_same_from_reset_from_checkpoints_and_in_batch(tmp_pa
         assert b["checkpoint"]["restored"] is not None
 
 
+# -- early stop past checkpoint 0 (long.elf) --------------------------------------
+
+LONG = R4 / "long.elf"
+SLOT = nm(LONG, "slot")
+LONG_ARGS = ["--program", LONG, "--max-cycles", 2000000, "--observe", f"{hex(SLOT)}:8"]
+
+
+@pytest.fixture(scope="module")
+def long_golden(tmp_path_factory):
+    ck = tmp_path_factory.mktemp("long") / "ck.bin"
+    g = run(LONG_ARGS + ["--checkpoints-out", ck])
+    (wrote,) = [c for c, k in run(LONG_ARGS + ["--arrival-addr", hex(nm(LONG, "wrote"))])["arrivals"]]
+    return g, wrote, ck
+
+
+def test_early_stop_cuts_from_a_checkpoint_past_0_and_only_on_the_whole_state(long_golden):
+    g, wrote, ck = long_golden
+    assert g["status"] == "completed" and g["cycles"] > 3 * 65536 and wrote > 65536
+    assert words(g["observed"][hex(SLOT)])[0] == 0x1234
+    dead = f"{target(0, 11)}:9:{wrote}:bitflip"      # x11, rewritten a few instructions on
+    line = f"{target(0, 10)}:9:{wrote}:bitflip"      # x10, stored into a line that stays dirty
+    reset = [run(LONG_ARGS + ["--fault", l]) for l in (dead, line)]
+    cut = batch(LONG_ARGS + ["--checkpoints", ck, "--early-stop", 16], [dead, line])
+    for a, b in zip(reset, cut):
+        assert {k: v for k, v in b.items() if k != "checkpoint"} == a
+    # The dead register: restored from a checkpoint past 0, cut at the next one.
+    c = cut[0]["checkpoint"]
+    assert c["restored"] >= 65536 and c["restored"] <= wrote and c["cut"] is not None and c["cut"] > wrote, c
+    assert c["full"] == 1 and cut[0]["fault"]["state_equal_at_end"] is True
+    # The stored flip: the registers, PCs and DRAM (the cheap state) are the
+    # golden's, the D-cache line is not: whole-state comparisons, no cut.
+    c = cut[1]["checkpoint"]
+    assert c["restored"] >= 65536 and c["full"] >= 1 and c["cut"] is None, c
+    assert words(cut[1]["observed"][hex(SLOT)])[0] == 0x1234 ^ (1 << 9)
+    assert cut[1]["fault"]["state_equal_at_end"] is False
+
+
+def test_a_damaged_checkpoint_is_an_error_line_and_the_batch_goes_on(long_golden, tmp_path):
+    g, wrote, ck = long_golden
+    b = bytearray(ck.read_bytes())
+    # File: magic, build, key, every, count; then per checkpoint cycle, hash,
+    # model (u32 size, bytes: u64 length first), bench. Change checkpoint 1's
+    # model length.
+    pos = 8 + 8 + 8 + 8 + 4
+    for i in range(2):
+        pos += 16
+        size = int.from_bytes(b[pos:pos + 4], "little")
+        if i == 1:
+            b[pos + 4:pos + 12] = (int.from_bytes(b[pos + 4:pos + 12], "little") + 8).to_bytes(8, "little")
+        pos += 4 + size
+        pos += 4 + int.from_bytes(b[pos:pos + 4], "little")
+    bad = tmp_path / "bad.bin"
+    bad.write_bytes(bytes(b))
+    early = f"{target(0, 11)}:9:100:bitflip"
+    lines = [f"{target(0, 11)}:9:{65536 + 10}:bitflip", early, f"{target(0, 10)}:1:{65536 + 20}:bitflip"]
+    r = batch(LONG_ARGS + ["--checkpoints", bad, "--early-stop", 16], lines)
+    assert len(r) == 3
+    assert "damaged checkpoints" in r[0]["error"] and "damaged checkpoints" in r[2]["error"]
+    assert r[1]["status"] == "completed" and r[1]["checkpoint"]["restored"] == 0
+
+
+def test_a_golden_that_timed_out_is_no_golden_end(tmp_path):
+    ck = tmp_path / "ck.bin"
+    g = run(MAP_ARGS[:3] + [3000] + MAP_ARGS[4:] + ["--checkpoints-out", ck])
+    assert g["status"] == "timeout"
+    line = f"{target(1, 20)}:3:20:bitflip"      # x20 of core 1 at cycle 20: rewritten by its SETALL
+    plain = run(MAP_ARGS + ["--fault", line])
+    (r,) = batch(MAP_ARGS + ["--checkpoints", ck, "--early-stop", 16], [line])
+    assert plain["fault"]["state_equal_at_end"] is True
+    assert {k: v for k, v in r.items() if k != "checkpoint"} == plain
+    assert r["checkpoint"]["cut"] is None and r["checkpoint"]["compared"] == 0
+
+
+def test_observe_is_two_whole_numbers():
+    for v in ("0x80003000:8x", "0x80003000x:8", "0x80003000:0xffffffffffffffff", "0x80003000:-1", ":8"):
+        p = subprocess.run([TB, "--program", MAP, "--observe", v], capture_output=True, text=True)
+        assert p.returncode == 2, v
+
+
+# -- a write-back in flight at the end (evict.elf) ---------------------------------
+
+EV = R4 / "evict.elf"
+LINE_A = nm(EV, "line")
+
+
+def test_a_line_on_its_way_to_the_dram_is_read_right_or_flagged():
+    args = ["--program", EV, "--observe", f"{hex(LINE_A)}:8"]
+    start = run(args + ["--max-cycles", 300000, "--arrival-addr", hex(nm(EV, "evicting"))])["arrivals"][0][0]
+    spin = run(args + ["--max-cycles", 300000, "--arrival-addr", hex(nm(EV, "spin"))])["arrivals"][0][0]
+    seen = {}
+
+    def at(c):
+        r = run(args + ["--max-cycles", c])
+        assert r["status"] == "timeout"
+        return c, words(r["observed"][hex(LINE_A)])[0], r.get("observed_pending", {}).get("releases", 0)
+
+    with ThreadPoolExecutor(8) as ex:
+        for c, v, rel in ex.map(at, range(start, spin + 40)):
+            seen[c] = (v, rel)
+    # Every end reads the stored value, or flags the line as on its way.
+    bad = {c: x for c, x in seen.items() if x[0] != 0x1122334455667788 and not x[1]}
+    assert not bad, bad
+    # The eviction happens in the window and its flight is seen.
+    assert any(rel for v, rel in seen.values()), "the write-back never in flight at an end"
+    assert seen[spin + 39] == (0x1122334455667788, 0)
+
+
 # -- zephyr_pi ------------------------------------------------------------------
 
 ZP = R4 / "zephyr_pi.elf"
@@ -301,3 +410,6 @@ def test_zephyr_pi_faults_are_the_same_with_checkpoints_on_and_off(zephyr_golden
     on = batch(args + ["--checkpoints", ck, "--early-stop", 16], lines)
     for a, b in zip(off, on):
         assert {k: v for k, v in b.items() if k != "checkpoint"} == a, (a, b)
+    # Restored past checkpoint 0, and early stop fires.
+    assert all(b["checkpoint"]["restored"] > 0 for b in on)
+    assert any(b["checkpoint"]["cut"] is not None for b in on), [b["checkpoint"] for b in on]
