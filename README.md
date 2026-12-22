@@ -12,7 +12,7 @@ HFIM's [RTL backend](https://github.com/HI-REST/hfim/blob/main/docs/backends/rtl
 | | [openC906](https://github.com/T-Head-Semi/openc906) at `b0c06eb1f8b3bae663bd8b87eac89ff48e68a57f`, default configuration (RV64GC, FPU, 32 KiB I$ and D$, Sv39), `designs/c906/openc906/` (Apache-2.0): `archs.riscv64`, board `hfim-rtl-c906` (0.4.0) |
 | Verilator | 5.030, image `verilator/verilator@sha256:f95cdc070ef5de2f6b0feb913dc4b708a140baa8b582cbc2654f2251938d2a1f` |
 | Forms | docker: image `hfim-sim-rtl:<version>`; native: Verilator built from source and the testbench, under `$HFIM_SIM_RTL` |
-| Testbench contract | protocol 1, [PROTOCOL.md](PROTOCOL.md); `--batch` runs many faults in one process; `--checkpoints` starts a fault from the golden's checkpoints (0.4.0); every fault record says whether the run's state at its end is the golden's, `fault.state_equal_at_end` (0.5.0); memory faults, `memory:ADDR:SIZE:BITS:CYCLE:MODEL`, and the golden's `sp_min` and RAM read trace (0.6.0) |
+| Testbench contract | protocol 1, [PROTOCOL.md](PROTOCOL.md); `--batch` runs many faults in one process; `--checkpoints` starts a fault from the golden's checkpoints (0.4.0); every fault record says whether the run's state at its end is the golden's, `fault.state_equal_at_end` (0.5.0); memory faults, `memory:ADDR:SIZE:BITS:CYCLE:MODEL`, and the golden's `sp_min` and RAM read trace (0.6.0); openC906's memories as targets, one per memory with its family, and the golden's line trace of the L1 caches, `--cache-trace` (0.7.0) |
 
 ## Install
 
@@ -119,13 +119,14 @@ retire port and the exception strobe; the testbench is the AXI slave, with
 the QEMU virt map (PROTOCOL.md, openC906). Only the state elements are
 public (a generated `.vlt`, not `--public-flat-rw`), which is 4x faster
 (G0: 8 s instead of 34 s for the `mmult` golden). The targets are the
-flip-flops; the cache, BHT and JTLB arrays (585,566 of the core's 615,694
-state bits) become targets only with `HFIM_RTL_C906_MEMORIES=1` at build
-time: measured, they cost no speed (the `mmult` golden 6.0 s against 6.2 s),
-but they would be 95% of the draw while their faults need a word-level
-model HFIM does not have yet (which line is valid; the D-cache is off in the
-template), and the list would be 71 MB instead of 0.6 MB, read at every
-campaign setup. `scripts/dead_elements.sh c906`
+flip-flops and, from 0.7.0, the memories: the cache, BHT and JTLB arrays
+and a few register arrays (585,566 of the core's 615,694 state bits), one
+target per memory (`"kind": "memory"`, its width, depth and family from
+`designs/c906/memories.txt`), so the list is 0.75 MB where one target per
+word was 71 MB. Making them public costs neither build time nor speed
+(measured against 0.6.0 below). A flop campaign's `all` stays the
+flip-flops; the caches are drawn by HFIM's `fault: cache_l1i` and
+`cache_l1d` (PROTOCOL.md, Caches). `scripts/dead_elements.sh c906`
 finds the dead targets with Yosys (about one minute), as for PicoRV32.
 
 ## Try the testbench
@@ -134,9 +135,9 @@ From the directory that holds this checkout (the image is built), the standalone
 of `tests/` sums 32 words and writes the result to the testbench's MMIO word:
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.6.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.7.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --program /p/sum.hex
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.6.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.7.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --program /p/sum.hex --max-cycles 7410 --fault 'cpuregs[10]:4:300:bitflip'
 ```
 
@@ -150,7 +151,7 @@ PROTOCOL.md). HFIM runs one such process per worker:
 
 ```sh
 printf 'cpuregs[10]:4:300:bitflip\nreg_next_pc:31:300:bitflip\n' | \
-    docker run -i --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.6.0 \
+    docker run -i --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.7.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --batch --program /p/sum.hex --max-cycles 7410
 ```
 
@@ -165,7 +166,7 @@ state is the golden's again at one of the next `M` checkpoints stops there
 with the golden's end, the record the run to the end prints (PROTOCOL.md):
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.6.0 sh -c '
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.7.0 sh -c '
     b=/opt/hfim-rtl/bin/hfim-rtl-picorv32
     $b --program /p/sum.hex --checkpoints-out /tmp/ck > /dev/null
     $b --program /p/sum.hex --max-cycles 7410 --fault "decoded_imm:7:300:bitflip" \
@@ -199,7 +200,7 @@ end. The record reports the address and the access before and after
 (PROTOCOL.md, Memory faults):
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.6.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.7.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --program /p/sum_riscv32.elf --max-cycles 8510 \
     --init-addr 0x30 --observe 0x2e4:4 --fault memory:0x264:4:4:63:bitflip
 ```
@@ -226,6 +227,33 @@ read per load): bit 4 flipped at 1505, after the line's first read, gives
 PicoRV32 the same kind of flip in the loop (`add a4,a4,a3` at `0x24c`, bit
 20) gives an sdc at cycles 100, 300 and 600.
 
+## Cache faults (openC906)
+
+0.7.0: a fault in a word of a memory of the design, such as the I-cache's
+data array, names the word, `<memory>[INDEX]:BIT:CYCLE:MODEL`, and the
+golden's `--cache-trace` records every fill and invalidation of each L1
+line (the valid bits and tags of the tag arrays), with the layout of a
+line's bytes in the data array, checked at the end against the RAM
+(PROTOCOL.md, Caches). The same flip as above, now in the I-cache's copy of
+`c.addw` (byte 24 of the loop's line, set 1 way 0, the word 11 of
+`x_aq_spsram_2048x32_0.x_aq_f_spsram_2048x32.ram0.mem`):
+
+```sh
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.7.0 \
+    /opt/hfim-rtl/bin/hfim-rtl-c906 --program /p/sum_riscv64.elf --max-cycles 17020 \
+    --init-addr 0x80000070 --observe 0x80000250:4 \
+    --fault x_cpu_top.x_aq_top_0.x_aq_core.x_aq_ifu_top.x_aq_ifu_icache.x_aq_ifu_icache_data_array.x_aq_spsram_2048x32_0.x_aq_f_spsram_2048x32.ram0.mem[11]:2:1300:bitflip
+```
+
+gives `"observed": {"0x80000250": "55020080"}` (sdc) with `"before": "0xb5",
+"after": "0xb1"` and the line valid (`cache_line`), where the RAM flip at
+1300 is masked; at cycle 1100, before the line is filled, the refill
+overwrites it (masked, the golden's state). HFIM draws these faults with
+`fault: cache_l1i` and `cache_l1d`, over every line or over the lines the
+golden's trace says are valid (`cache_lines`). The template keeps the
+D-cache off: no D-cache line is ever valid, and its trace has no line
+layout.
+
 ## Layout
 
 | Path | What |
@@ -234,7 +262,7 @@ PicoRV32 the same kind of flip in the loop (`add a4,a4,a3` at `0x24c`, bit
 | `Dockerfile`, `build.sh` | the image |
 | `install.sh` | the native form |
 | `designs/picorv32/` | the design, its licence, the target exclusions, the dead targets (`dead.txt`), the GPR names (`arch_regs.txt`) and the testbench's view of the core for Yosys (`tb_env.v`) |
-| `designs/c906/` | openC906 (vendored), its file list, the wrapper `c906_top.sv`, the patch, the exclusions, the dead targets and the GPR names (`arch_regs.txt`) |
+| `designs/c906/` | openC906 (vendored), its file list, the wrapper `c906_top.sv`, the patch, the exclusions, the dead targets, the GPR names (`arch_regs.txt`) and the family of each memory (`memories.txt`) |
 | `tb/tb_picorv32.cpp`, `tb/tb_c906.cpp`, `tb/checkpoint.h` | the testbenches, and their checkpoints |
 | `scripts/` | the build both forms share, the target enumeration and the dead-target generation (`dead_elements.sh`) |
 | `tests/` | a standalone program for a quick check, `sum_riscv32.elf` and `sum_riscv64.elf` (HFIM's `sum` for PicoRV32 and openC906) and `test_testbench.py`, the testbenches' own checks (`HFIM_SIM_RTL=<prefix> python3 -m pytest tests`) |

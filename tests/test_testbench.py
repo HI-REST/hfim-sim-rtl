@@ -3,7 +3,8 @@
 """The testbenches of a built prefix (HFIM_SIM_RTL=<prefix>, the native form's
 root): the read trace, state_equal_at_end, fault.instret and the
 propagation of a written flop (0.5.0); memory faults, sp_min, the RAM read
-trace and the target list's kind and arch_reg (0.6.0). HFIM's own tests (tests/test_rtl_*.py
+trace and the target list's kind and arch_reg (0.6.0); openC906's memories as
+targets, a fault in a cache word and the golden's cache trace (0.7.0). HFIM's own tests (tests/test_rtl_*.py
 in hfim) cover the rest of the contract.
 
     HFIM_SIM_RTL=<prefix> python3 -m pytest tests
@@ -307,11 +308,14 @@ def test_sp_min_and_ram_trace(design):
         assert p.returncode == 2
 
 
-def test_every_target_is_a_flop_and_picorv32_names_its_registers():
+def test_every_target_is_a_flop_or_a_memory_and_picorv32_names_its_registers():
     for design in ("picorv32", "c906"):
         targets = json.load(open(Path(PREFIX) / "share" / design / "targets.json"))
-        assert {t["kind"] for t in targets} == {"flop"}
-        assert {k for t in targets for k in t} <= {"name", "width", "kind", "arch_reg", "dead", "dead_bits"}
+        # 0.7.0: openC906's memories, one target each; PicoRV32 has none.
+        assert {t["kind"] for t in targets} == ({"flop", "memory"} if design == "c906" else {"flop"})
+        assert {k for t in targets for k in t} <= {"name", "width", "kind", "arch_reg", "dead", "dead_bits",
+                                                   "depth", "family"}
+        assert all(("depth" in t and "family" in t) == (t["kind"] == "memory") for t in targets)
         regs = {t["arch_reg"]: t["name"] for t in targets if "arch_reg" in t}
         assert sorted(regs) == sorted(f"x{n}" for n in range(1, 32))
         if design == "picorv32":
@@ -331,3 +335,91 @@ def test_c906_a_fault_in_code_the_icache_holds_does_not_act_a_data_fault_does():
            for c in (1100, 1300, 1600)}
     assert obs == {1100: "55020080", 1300: "9b000000", 1600: "9b000000"}
     assert rec(C906, "--fault", "memory:0x80000228:4:4:1505:bitflip")["observed"]["0x80000250"] == "ab000000"
+
+
+# -- 0.7.0: the memories and the caches ----------------------------------------
+
+ICACHE = "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_ifu_top.x_aq_ifu_icache."
+IDATA = ICACHE + "x_aq_ifu_icache_data_array.x_aq_spsram_2048x32_{}.x_aq_f_spsram_2048x32.ram{}.mem"
+
+
+def test_c906_memories_are_one_target_each_with_their_family():
+    """Every memory of the design is one target with its width, depth and
+    family (designs/c906/memories.txt); the flip-flops are those of 0.6.0."""
+    targets = json.load(open(Path(PREFIX) / "share" / "c906" / "targets.json"))
+    mems = [t for t in targets if t["kind"] == "memory"]
+    fams = {}
+    for t in mems:
+        fams.setdefault(t["family"], []).append(t)
+    assert {f: len(v) for f, v in fams.items()} == {"cache_l1i": 16, "cache_l1d": 256, "cache_tag": 243,
+                                                    "branch_pred": 16, "tlb": 5, "array": 8}
+    assert {(t["width"], t["depth"]) for t in fams["cache_l1i"]} == {(8, 2048)}
+    assert {(t["width"], t["depth"]) for t in fams["cache_l1d"]} == {(1, 1024)}
+    assert sum(t["width"] * t["depth"] for t in mems) == 585566
+    flops = [t for t in targets if t["kind"] == "flop"]
+    assert (len(flops), sum(t["width"] for t in flops)) == (4317, 30128)
+
+
+def test_c906_a_word_of_a_memory_is_a_fault_target():
+    """mem[INDEX]:BIT:CYCLE:MODEL writes one bit of a word: before and after,
+    as a flip-flop's; an index past the memory is no target."""
+    word = IDATA.format(1, 2) + "[2047]"
+    r = rec(C906, "--fault", f"{word}:7:1300:bitflip")
+    assert {k: r["fault"][k] for k in ("target", "bit", "width", "applied", "before", "after")} == \
+        {"target": word, "bit": 7, "width": 8, "applied": True, "before": "0x0", "after": "0x80"}
+    p = subprocess.run(C906 + ["--fault", IDATA.format(1, 2) + "[2048]:0:10:bitflip"], capture_output=True,
+                       text=True)
+    assert p.returncode == 2 and "no state element" in p.stderr
+    p = subprocess.run(C906 + ["--fault", IDATA.format(1, 2) + ":0:10:bitflip"], capture_output=True, text=True)
+    assert p.returncode == 2 and "no state element" in p.stderr
+
+
+def test_c906_cache_trace_follows_every_line_and_checks_the_layout():
+    """--cache-trace: the three I-cache lines sum fills (the loop's line at
+    0x80000040 valid from 1135, after its refill read at 1132), each equal
+    to the RAM at the end; the D-cache (off) fills none. The rest of the
+    record is the plain golden's."""
+    g = rec(C906, "--cache-trace")
+    ic, dc = g["cache_trace"]["l1i"], g["cache_trace"]["l1d"]
+    assert (ic["sets"], ic["ways"], ic["line_bytes"], ic["tag_low_bit"]) == (256, 2, 64, 12)
+    assert ic["initial"] == [] and ic["events"] == [[1097, 0, 1, "0x80000"], [1135, 2, 1, "0x80000"],
+                                                    [1675, 4, 1, "0x80000"]]
+    assert ic["check"] == {"valid": 3, "equal": 3}
+    assert len(ic["layout"]["memories"]) == 16 and [len(w) for w in ic["layout"]["ways"]] == [64, 64]
+    assert (dc["sets"], dc["ways"], dc["events"], dc["layout"], dc["check"]) == (64, 8, [], None, None)
+    assert {k: v for k, v in g.items() if k != "cache_trace"} == rec(C906)
+    for opt in (["--fault", IDATA.format(0, 0) + "[11]:2:1300:bitflip"], ["--batch"]):
+        p = subprocess.run(C906 + ["--cache-trace"] + opt, input="", capture_output=True, text=True)
+        assert p.returncode == 2 and "--cache-trace" in p.stderr
+
+
+def test_c906_a_flip_in_a_cached_instruction_acts_until_the_line_is_refilled():
+    """Byte 24 of the loop's line (set 1, way 0) is data 0, ram0, word 11:
+    the low byte of c.addw a5,a5,a3 (0xb5). Bit 2 flipped there at 1300
+    (the line valid) is an sdc, where the same flip in the RAM is masked
+    (test above); at 1100, before the fill, the refill overwrites it. The
+    record names the line and its state."""
+    word = IDATA.format(0, 0) + "[11]"
+    hit = rec(C906, "--fault", f"{word}:2:1300:bitflip")
+    assert hit["observed"]["0x80000250"] == "55020080"
+    assert (hit["fault"]["before"], hit["fault"]["after"]) == ("0xb5", "0xb1")
+    assert hit["fault"]["cache_line"] == {"cache": "l1i", "set": 1, "way": 0, "line": 2, "byte": 24,
+                                          "valid": True, "tag": "0x80000"}
+    early = rec(C906, "--fault", f"{word}:2:1100:bitflip")
+    assert early["observed"]["0x80000250"] == "9b000000" and early["fault"]["state_equal_at_end"] is True
+    assert early["fault"]["cache_line"]["valid"] is False
+
+
+def test_c906_cache_faults_are_the_same_in_every_mode(tmp_path):
+    """Batch and one-fault, from reset and from checkpoints, with and without
+    early stop: the same record but the checkpoint field."""
+    ck = tmp_path / "ck"
+    run(C906, "--checkpoints-out", str(ck))
+    faults = [IDATA.format(0, 0) + "[11]:2:1300:bitflip", IDATA.format(0, 0) + "[11]:2:1100:bitflip",
+              IDATA.format(3, 1) + "[9]:5:1400:bitflip", IDATA.format(2, 0) + "[8]:0:1200:stuck1",
+              ICACHE + "x_aq_ifu_icache_tag_array.x_aq_spsram_256x59.x_aq_f_spsram_256x59.ram2.mem[1]:28:1300:bitflip"]
+    alone = [run(C906, "--fault", f)[0] for f in faults]
+    assert batch(C906, faults) == alone
+    strip = lambda s: re.sub(r', "checkpoint": \{[^}]*\}', "", s)  # noqa: E731
+    for extra in ([], ["--early-stop", "16"]):
+        assert [strip(s) for s in batch(C906, faults, "--checkpoints", str(ck), *extra)] == alone

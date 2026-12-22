@@ -16,7 +16,10 @@ can stop early (see [Checkpoints](#checkpoints)). 0.5.0 adds
 `fault.state_equal_at_end` to every fault run's record (see
 [State at the end](#state-at-the-end)) and the openC906 read trace. 0.6.0
 adds faults in the testbench's RAM and the golden's `sp_min` and RAM read
-trace (see [Memory faults](#memory-faults)).
+trace (see [Memory faults](#memory-faults)). 0.7.0 makes openC906's
+memories (its caches, BHT, JTLB) targets, one per memory, a fault naming a
+word, and adds the golden's line trace of its L1 caches (see
+[Caches](#caches-openc906)).
 
 ## Command line
 
@@ -38,9 +41,10 @@ hfim-rtl-picorv32 --list-targets <names file>
 | `--max-cycles` | the cycle at which the run stops as `timeout` (default 1000000) |
 | `--init-addr` | the address whose first instruction fetch is reported as `fim_init_cycle` |
 | `--observe` | bytes of RAM read at the end of the run, reported in `observed` |
-| `--fault` | `TARGET`: a state element (`reg_pc`, `cpuregs[10]`); `BIT`: inside its width; `CYCLE`: from 0; `MODEL`: `bitflip`, `stuck0`, `stuck1` |
+| `--fault` | `TARGET`: a state element (`reg_pc`, `cpuregs[10]`) or, 0.7.0, a word of a memory target (`<memory>[INDEX]`, INDEX from 0 to its depth - 1); `BIT`: inside its width; `CYCLE`: from 0; `MODEL`: `bitflip`, `stuck0`, `stuck1` |
 | `--fault memory:..` | 0.6.0: a fault in the RAM ([Memory faults](#memory-faults)) |
 | `--sp-min`, `--ram-trace` | 0.6.0, a run without a fault: the lowest sp and the RAM words read ([Memory faults](#memory-faults)) |
+| `--cache-trace` | 0.7.0, openC906, a run without a fault: each L1 cache line's valid bit and tag over the run ([Caches](#caches-openc906)) |
 | `--batch` | the faults come on stdin, one per line (no `--fault`) |
 | `--read-trace` | add `read_trace` to the result: the targets the run never reads (0.3.0, the manifest's `read_trace: true`) |
 | `--checkpoints-out` | a run without a fault (the golden) writes its checkpoints there; `-` frames them on stdout (0.4.0) |
@@ -263,7 +267,8 @@ fault and without `--checkpoints` (usage error otherwise; they go with
   optional never-read pruning of a memory campaign (off by default).
 
 **Caches (openC906).** The template turns on the I-cache and leaves the
-D-cache off (MHCR `0x71`). Data loads and stores go to the RAM, so a fault
+D-cache off (MHCR `0x71`; a fault in the caches themselves is in
+[Caches](#caches-openc906)). Data loads and stores go to the RAM, so a fault
 in a data word acts at the next load of it, as on QEMU. Instruction
 fetches go through the I-cache: a fault in code acts only when its line is
 next filled from the RAM (a read in `ram_trace`), so a fault in a loop the
@@ -287,11 +292,25 @@ prints, minus `designs/picorv32/exclude.txt`:
 {"name": "cpuregs[10]", "width": 32, "kind": "flop", "arch_reg": "x10"}
 ```
 
-The fields are `name`, `width`, `kind`, `arch_reg`, `dead` and `dead_bits`.
-`kind` is `flop` for every target: a flip-flop or a register-file word
-(PicoRV32's `cpuregs[N]`, which 0.5.0 listed as `memory_word`); `memory` is
-kept for a whole memory of the design (a later version). The list, its order
-and its widths are those of 0.5.0. `"arch_reg": "xN"` (0.6.0 on PicoRV32, as
+The fields are `name`, `width`, `kind`, `depth`, `family`, `arch_reg`,
+`dead` and `dead_bits`. `kind` is `flop` for a flip-flop or a register-file
+word (PicoRV32's `cpuregs[N]`, which 0.5.0 listed as `memory_word`), and,
+0.7.0, `memory` for a whole memory of the design (an unpacked array an
+always block writes with `<=`; openC906's only): `width` is a word's,
+`depth` its words (indexed 0 to depth - 1), and `family` what it holds,
+from the hand-written `designs/c906/memories.txt` (first regular
+expression of the whole name that matches; `cache_l1i` and `cache_l1d` the
+data arrays of the L1 caches, `cache_tag` their tags, valid, dirty and
+replacement bits, `branch_pred` the BHT, `tlb` the JTLB, `array` a register
+array):
+
+```json
+{"name": "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_ifu_top.x_aq_ifu_icache.x_aq_ifu_icache_data_array.x_aq_spsram_2048x32_0.x_aq_f_spsram_2048x32.ram0.mem", "width": 8, "kind": "memory", "depth": 2048, "family": "cache_l1i"}
+```
+
+A fault in a memory names one word, `<name>[INDEX]:BIT:CYCLE:MODEL`, and is
+written and read back as a flip-flop's. The flip-flops, their order and
+their widths are those of 0.5.0. `"arch_reg": "xN"` (0.6.0 on PicoRV32, as
 openC906) names the integer register a target is
 (`designs/picorv32/arch_regs.txt`: `cpuregs[N]` is `xN`, x1 to x31). `"dead": "param"` (0.3.0) marks a target
 no output the testbench reads depends on, with this build's parameters and
@@ -502,13 +521,81 @@ Every option above means the same; what differs:
   also prints the read indices (`rd <cycle> <reg>`) and the integer write
   strobes (`wb <cycle> <reg> <port>`).
 - The targets (`share/c906/targets.json`) are the flip-flops of every
-  instance below `c906_top` (4,317, 30,128 bits), named by their instance
+  instance below `c906_top` (4,317, 30,128 bits) and, 0.7.0, its 544
+  memories (585,566 bits; [Caches](#caches-openc906)), named by their instance
   path (`x_cpu_top.x_aq_top_0.x_aq_core.x_aq_rtu_top.x_aq_rtu_retire.retire_vld`),
   minus the wrapper's own (`designs/c906/exclude.txt`). The integer
   registers carry `"arch_reg": "x1"` to `"x31"` (`designs/c906/arch_regs.txt`;
   each is a 64-bit flop bank, `x_aq_idu_id_gpr_gated_reg_<n>.reg_dout`), and
   317 targets (2,127 bits) are `"dead": "param"` (`designs/c906/dead.txt`,
-  from Yosys, as PicoRV32's). The memories (cache data and tags, BHT, JTLB:
-  585,566 bits more) are no targets unless the package is built with
-  `HFIM_RTL_C906_MEMORIES=1`, which adds them one target per word (332,628
-  targets, a 71 MB list) as `"kind": "memory_word"`.
+  from Yosys, as PicoRV32's). Before 0.7.0 the memories were targets only
+  in a build with `HFIM_RTL_C906_MEMORIES=1`, one per word (332,628
+  targets, a 71 MB list, `"kind": "memory_word"`); 0.7.0 always lists them,
+  one per memory (a list of 0.75 MB), and the option is gone. Measured on
+  `mmult` against 0.6.0: the same build time (c906 alone, 8 jobs: 105.4 s
+  both), the same golden time (6.4 to 7.0 s against 6.4 to 8.5 s, five runs each, alternated, at load 15) and the same
+  rows of every campaign on the flip-flops, registers and RAM.
+
+## Caches (openC906)
+
+0.7.0, the manifest's `archs.riscv64.cache_trace: true` (PicoRV32 has no
+cache). The C906's L1 caches, 32 KiB each, are memories of the design
+(`designs/c906/memories.txt`), and a fault in one of their words is a
+target's (`<memory>[INDEX]`). Lines are numbered `set * ways + way`:
+
+| | I-cache (`aq_ifu_icache`) | D-cache (`aq_dcache_top`) |
+|---|---|---|
+| geometry | 256 sets, 2 ways, 64-byte lines | 64 sets, 8 ways, 64-byte lines |
+| data (`family`) | 16 RAMs of 2048 x 8 bits (`cache_l1i`) | 256 RAMs of 1024 x 1 bit (`cache_l1d`) |
+| valid bit and tag | `aq_f_spsram_256x59`: `ram2.mem[set]` way 0, `ram1.mem[set]` way 1; bit 28 valid, bits 27:0 the tag (address bits 39:12) | `x_aq_dcache_tag_array_bank<0,1>` ways 0-3, 4-7, each two `aq_f_spsram_64x58` of 58 one-bit RAMs: per way 29 bits, the tag then the valid bit |
+| line layout | given (below) | not given (the template keeps the D-cache off) |
+
+**The golden's line trace.** `--cache-trace` on a run without a fault and
+without `--checkpoints` (usage error otherwise) adds, after `ram_trace`:
+
+```json
+"cache_trace": {"l1i": {"sets": 256, "ways": 2, "line_bytes": 64, "tag_low_bit": 12,
+                        "initial": [], "events": [[1097, 0, 1, "0x80000"], [1135, 2, 1, "0x80000"]],
+                        "layout": {"set_shift": 3, "memories": [..16 names..], "ways": [[[0, 1], ..], [..]]},
+                        "check": {"valid": 3, "equal": 3}},
+                "l1d": {"sets": 64, "ways": 8, .., "events": [], "layout": null, "check": null}}
+```
+
+`initial` holds the lines valid before the first cycle, `[line, 1, tag]`
+(none: the arrays start at zero); `events` every change of a line after a
+rising edge, `[cycle, line, valid, tag]`: a fill (valid 1 with its tag), an
+invalidation or the start of a refill (valid 0). A tag RAM latches the set
+it accesses (`addr_holding`) and writes only that set, so after each edge
+the testbench reads the lines of the set each tag RAM names and records
+what changed: a line is valid at cycle `N` (a fault written after the
+rising edge of `N` finds it valid) when its last event at or before `N`
+has valid 1. `layout` gives, for each way, the line's 64 bytes in address
+order as `[memory, low]`: byte `b` of line (set, way) is the word
+`memories[memory][set << set_shift | low]` (the I-cache's data array,
+`aq_ifu_icache_data_array`: four 32-bit SRAMs, each of four byte RAMs,
+whose index ends in a bit that picks the way). The tag gives the address,
+`tag << tag_low_bit | (set * line_bytes) mod 2^tag_low_bit`, and `check`
+reads every line valid at the end against the RAM at its address (`equal`
+of `valid`: the layout's proof; code the program never overwrites is
+always equal). `null` without a layout.
+
+**A fault in a cache word.** A fault in a word of the I-cache's data array
+adds `"cache_line"` to its record, after `instret`: the line it is in and
+its state when the fault is first written (a data word changes no tag):
+
+```json
+"cache_line": {"cache": "l1i", "set": 1, "way": 0, "line": 2, "byte": 24, "valid": true, "tag": "0x80000"}
+```
+
+Measured on `tests/sum_riscv64.elf`: byte 24 of line 2 (0x80000058, the
+low byte of the loop's `c.addw a5,a5,a3`, 0xb5) is
+`x_aq_spsram_2048x32_0.x_aq_f_spsram_2048x32.ram0.mem[11]`; bit 2 flipped
+there at cycle 1300, the line valid since 1135, gives `result`
+`0x80000255` (sdc) where the same flip in the RAM is masked (the loop runs
+from the cache, [Memory faults](#memory-faults)); at 1100, before the fill,
+the refill overwrites it and the run is the golden's (`state_equal_at_end`
+true). The core uses a data word only on a hit of its line, so a fault in a
+line that is not valid is overwritten by the line's next fill or never
+read, and one in the D-cache's data array (off in the template) is never
+read. Checkpoints and early
+stop hold the memories as every other variable of the model.

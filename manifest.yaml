@@ -8,7 +8,7 @@
 # (riscv32: PicoRV32, riscv64: openC906; no arch: riscv32), and its board
 # must be that entry's machine.
 name: hfim-sim-rtl
-version: 0.6.0
+version: 0.7.0
 description: >-
   HFIM's RTL testbenches: PicoRV32 (YosysHQ ef203c2, RV32I) and openC906 (T-Head b0c06eb,
   RV64GC) verilated with Verilator 5.030; bit flips and stuck-at faults on the cores'
@@ -17,7 +17,10 @@ description: >-
 # list as a whole, so it would run a riscv64 (openC906) campaign on PicoRV32:
 # the package names 1.21.0, the first core that picks the design by arch.
 # (0.4.0 named >=1.19.3; those cores keep 0.3.0 and 0.4.0.)
-core: ">=1.21.0,<2"           # 1.21.0 reads batch:, read_trace:, checkpoints: and picks the design by the campaign's arch
+# 0.7.0 lists openC906's memories in targets.json (kind memory): a core
+# before 1.24.0 reads them as flip-flops and draws them in target_elements:
+# [all], so 0.7.0 names 1.24.0; older cores keep 0.6.0.
+core: ">=1.24.0,<2"           # 1.24.0 leaves kind memory out of the flop draw and reads cache_trace
 backends: [rtl]
 protocol: 1                      # the testbench's JSON contract (PROTOCOL.md)
 # The testbench takes --batch: one process runs fault after fault, read from
@@ -60,17 +63,20 @@ archs:
     ram_base: "0x80000000"       # QEMU virt's RAM base: the C906 template's link.ld unchanged
     ram_size: "0x4000000"
     exit_device: "0x100000"
-    targets: share/c906/targets.json       # the flip-flops; x1..x31 tagged "arch_reg"
+    targets: share/c906/targets.json       # the flip-flops and the memories (family from memories.txt); x1..x31 tagged "arch_reg"
+    # 0.7.0: the design's memories are targets ("kind": "memory": the
+    # caches, BHT, JTLB), a fault names a word (mem[INDEX]:BIT:CYCLE:MODEL),
+    # and the golden takes --cache-trace, each L1 line's valid bit and tag
+    # over the run (PROTOCOL.md, Caches). A core that does not read this key
+    # never asks for it. PicoRV32 has no cache.
+    cache_trace: true
 runtime:
   docker:
-    image: hfim-sim-rtl:0.6.0
+    image: hfim-sim-rtl:0.7.0
     root: /opt/hfim-rtl
     binary:
       riscv32: /opt/hfim-rtl/bin/hfim-rtl-picorv32
       riscv64: /opt/hfim-rtl/bin/hfim-rtl-c906
-    prebuilt:
-      ref: ghcr.io/hi-rest/hfim-sim-rtl@sha256:28d8ca15ec4a22872689ef34c9ab233d7f3f1480dab55eb31378e82f6436d178
-      platforms: [linux/amd64, linux/arm64]   # amd64 on every host, as hfim-sim-gem5
   native:
     install: install.sh      # Verilator 5.030 from source, then the testbench
     root: ${HFIM_SIM_RTL}

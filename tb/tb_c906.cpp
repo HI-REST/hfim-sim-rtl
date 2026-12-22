@@ -25,6 +25,7 @@
 //                 [--observe ADDR:SIZE]... [--fault TARGET:BIT:CYCLE:MODEL]
 //                 [--read-trace] [--checkpoints-out <file|-> [--checkpoint-count N]]
 //                 [--checkpoints <file|-> [--early-stop M]] [--gprs] [--trace-retire]
+//                 [--sp-min] [--ram-trace] [--cache-trace]
 //   hfim-rtl-c906 --batch --program <elf|-> [--max-cycles N] [--init-addr A]
 //                 [--observe ADDR:SIZE]... [--read-trace]
 //                 [--checkpoints <file|-> [--early-stop M]]
@@ -38,6 +39,10 @@
 // forced again after every later write beat into those bytes. --sp-min and
 // --ram-trace add the golden's lowest sp and the RAM words it read to a
 // fault-free record.
+//
+// 0.7.0: the design's memories are targets too, one per memory; a fault in
+// a word is mem[INDEX]:BIT:CYCLE:MODEL. --cache-trace adds to a fault-free
+// record each L1 cache line's valid bit and tag over the run (Caches).
 
 #include "Vc906_top.h"
 #include "verilated.h"
@@ -232,6 +237,9 @@ struct Fault {
     std::vector<uint32_t> before, after;
     long long reapplied = 0;  // stuck-at: later edges where the bit had to be forced again
     long long instret = -1;   // instructions retired when it was first written
+    // 0.7.0, a word of the I-cache's data array: its line when first
+    // written (record "cache_line").
+    std::string cache_line;
 };
 
 // A whole field as an unsigned number (0x hex or decimal), or false.
@@ -349,6 +357,266 @@ static void apply(Fault& f, Vc906_top* top, long long instret) {
     }
 }
 
+// -- caches (0.7.0) ----------------------------------------------------------
+
+// The two L1 caches, as the testbench reads their line state for
+// --cache-trace and for the record of a fault in a cache data word: for each
+// line (set, way, numbered set * ways + way) its valid bit and its tag, from
+// the tag arrays (designs/c906/memories.txt: family cache_tag).
+//
+// I-cache (aq_ifu_icache, 32 KiB): 256 sets of 2 ways of 64-byte lines. The
+// tag array aq_f_spsram_256x59 holds, per set, way 0 in ram2.mem and way 1
+// in ram1.mem: bit 28 the valid bit, bits 27:0 the tag (address bits 39:12),
+// and the replacement bit in ram0.mem. The data array (family cache_l1i) is
+// four aq_f_spsram_2048x32 of four byte-wide RAMs each, x_aq_spsram_2048x32_<i>
+// .x_aq_f_spsram_2048x32.ram<k>.mem: word set*8 + q*2 + b holds byte k of the
+// 32-bit word j of the line's 16-byte quarter q, with (aq_ifu_icache_data_array:
+// way 1 writes word j into data j, way 0 into data (j+2)%4; each way's index
+// ends in b = 1 in data 2 and 3 and b = 0 in data 0 and 1 for way 1, the other
+// way round for way 0). The record of the golden checks this layout: every
+// line valid at the end holds the RAM's 64 bytes at its address.
+//
+// D-cache (aq_dcache_top, 32 KiB): 64 sets of 8 ways; ways 0-3 in
+// x_aq_dcache_tag_array_bank0, 4-7 in bank1, each two aq_f_spsram_64x58
+// (x_aq_spsram_64x58_bank0: ways 0 and 1 of the four, bank1: 2 and 3) of 58
+// one-bit RAMs, RAM_DIN_VEC[n].ram_instance.mem: per way 29 bits, the tag in
+// bits 0-27 and the valid bit 28 (way 1 of the pair from bit 29). Its data
+// layout is not given (the template keeps the D-cache off).
+//
+// Every tag RAM latches the set it accesses in addr_holding, and writes
+// only that set: after each rising edge the trace reads the lines of the
+// set each tag RAM's addr_holding names, and records every change.
+static const char* ICACHE = "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_ifu_top.x_aq_ifu_icache.";
+static const char* DCACHE = "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_lsu_top.x_aq_dcache_top.";
+
+// One memory of the design, its words resolved on first use.
+struct Mem {
+    std::string name;
+    std::vector<Element> word;
+    Mem(const std::string& n, int depth) : name(n), word(depth) {}
+    Element& at(int i) {
+        Element& e = word[i];
+        if (!e.h) {
+            e.name = name + "[" + std::to_string(i) + "]";
+            if (!resolve(e)) usage_error("no memory word " + e.name + " (a build without the memories)");
+        }
+        return e;
+    }
+    void release() {
+        for (Element& e : word)
+            if (e.h) vpi_release_handle(e.h), e.h = nullptr;
+    }
+};
+
+struct Way {
+    int ram;                              // the tag RAM (Cache::addr) that holds it
+    int valid_mem, valid_bit;             // the word (Cache::mems, at the set) and bit of the valid bit
+    std::vector<std::pair<int, int>> tag;  // the tag's bits, low first: (memory, bit)
+};
+
+struct Cache {
+    std::string key;  // l1i, l1d
+    int sets = 0, ways = 0, line_bytes = 64, tag_low = 12;
+    std::vector<Element> addr;  // each tag RAM's addr_holding
+    std::vector<Mem> mems;      // the tag arrays' memories
+    std::vector<Way> way;
+    // The data layout (empty: not given): per way, the line's bytes in
+    // address order as (data memory, low index bits); the word is
+    // set << set_shift | low.
+    std::vector<Mem> data;
+    int set_shift = 0;
+    std::vector<std::vector<std::pair<int, int>>> bytes;
+    // The trace: each line's valid bit and tag at the last read.
+    std::vector<int8_t> valid;
+    std::vector<uint64_t> tag;
+    std::vector<std::string> initial, events;
+
+    // Whether a way's tag is in the word of its valid bit (one read).
+    bool cheap(int w) const {
+        for (const auto& tb : way[w].tag)
+            if (tb.first != way[w].valid_mem) return false;
+        return true;
+    }
+    // The valid bit of line (set, w), and in `t` its tag when it is valid
+    // and `tag_too` (else 0).
+    bool read(int set, int w, uint64_t& t, bool tag_too) {
+        const Way& wy = way[w];
+        std::vector<uint32_t> v = read_words(mems[wy.valid_mem].at(set));
+        bool valid = (v[wy.valid_bit / 32] >> (wy.valid_bit % 32)) & 1;
+        t = 0;
+        if (valid && tag_too)
+            for (size_t i = 0; i < wy.tag.size(); i++) {
+                const auto& tb = wy.tag[i];
+                std::vector<uint32_t> x = tb.first == wy.valid_mem ? v : read_words(mems[tb.first].at(set));
+                t |= (uint64_t)((x[tb.second / 32] >> (tb.second % 32)) & 1) << i;
+            }
+        return valid;
+    }
+    std::string line_json(int line, bool v, uint64_t t) const {
+        return "[" + std::to_string(line) + ", " + (v ? "1" : "0") + ", " + json_str(hex64(t)) + "]";
+    }
+    // The state at reset, before the first cycle.
+    void start() {
+        valid.assign(sets * ways, 0);
+        tag.assign(sets * ways, 0);
+        for (int set = 0; set < sets; set++)
+            for (int w = 0; w < ways; w++) {
+                uint64_t t;
+                int line = set * ways + w;
+                valid[line] = read(set, w, t, true);
+                tag[line] = t;
+                if (valid[line]) initial.push_back(line_json(line, true, t));
+            }
+    }
+    // After the rising edge of `cycle`: the sets the tag RAMs accessed.
+    void poll(long long cycle) {
+        for (size_t r = 0; r < addr.size(); r++) {
+            int set = (int)(read_words(addr[r])[0] % (uint32_t)sets);
+            for (int w = 0; w < ways; w++) {
+                if (way[w].ram != (int)r) continue;
+                uint64_t t;
+                int line = set * ways + w;
+                // A tag of its own RAMs is read only when the valid bit
+                // changes (a refill writes the line invalid first).
+                bool c = cheap(w);
+                bool v = read(set, w, t, c);
+                if (v == (bool)valid[line] && (!v || !c || t == tag[line])) continue;
+                if (v && !c) read(set, w, t, true);
+                valid[line] = v;
+                tag[line] = t;
+                events.push_back("[" + std::to_string(cycle) + ", " + line_json(line, v, t).substr(1));
+            }
+        }
+    }
+    // The address of the line (set, way) with tag t.
+    uint64_t address(int set, uint64_t t) const {
+        return (t << tag_low) | (((uint64_t)set * line_bytes) & ((1ull << tag_low) - 1));
+    }
+    // A data word's line: its set, way and the byte of the line it holds
+    // (false: not a data word of this cache).
+    bool line_of(const std::string& name, int& set, int& w, int& byte) const {
+        size_t lb = name.rfind('[');
+        if (lb == std::string::npos || bytes.empty()) return false;
+        std::string base = name.substr(0, lb);
+        long idx = strtol(name.c_str() + lb + 1, nullptr, 10);
+        for (size_t m = 0; m < data.size(); m++) {
+            if (data[m].name != base) continue;
+            int low = (int)(idx & ((1 << set_shift) - 1));
+            set = (int)(idx >> set_shift);
+            for (w = 0; w < ways; w++)
+                for (byte = 0; byte < (int)bytes[w].size(); byte++)
+                    if (bytes[w][byte] == std::make_pair((int)m, low)) return true;
+        }
+        return false;
+    }
+    std::string layout_json() const {
+        if (bytes.empty()) return "null";
+        std::string o = "{\"set_shift\": " + std::to_string(set_shift) + ", \"memories\": [";
+        for (size_t m = 0; m < data.size(); m++) o += (m ? ", " : "") + json_str(data[m].name);
+        o += "], \"ways\": [";
+        for (int w = 0; w < ways; w++) {
+            o += w ? ", [" : "[";
+            for (size_t b = 0; b < bytes[w].size(); b++)
+                o += (b ? ", [" : "[") + std::to_string(bytes[w][b].first) + ", " + std::to_string(bytes[w][b].second) + "]";
+            o += "]";
+        }
+        return o + "]}";
+    }
+    // At the end of the run: every valid line against the RAM (the layout's
+    // check), "null" without a layout.
+    std::string check_json(const std::vector<uint8_t>& ram) {
+        if (bytes.empty()) return "null";
+        int n = 0, equal = 0;
+        for (int set = 0; set < sets; set++)
+            for (int w = 0; w < ways; w++) {
+                uint64_t t;
+                if (!read(set, w, t, true)) continue;
+                n++;
+                uint64_t a = address(set, t);
+                bool same = a >= RAM_BASE && a + line_bytes <= RAM_BASE + RAM_BYTES;
+                for (int b = 0; same && b < line_bytes; b++) {
+                    auto c = bytes[w][b];
+                    uint32_t v = read_words(data[c.first].at((set << set_shift) | c.second))[0] & 0xff;
+                    same = v == ram[a - RAM_BASE + b];
+                }
+                equal += same;
+            }
+        return "{\"valid\": " + std::to_string(n) + ", \"equal\": " + std::to_string(equal) + "}";
+    }
+    std::string json(const std::vector<uint8_t>& ram) {
+        std::string o = "{\"sets\": " + std::to_string(sets) + ", \"ways\": " + std::to_string(ways) +
+                        ", \"line_bytes\": " + std::to_string(line_bytes) + ", \"tag_low_bit\": " +
+                        std::to_string(tag_low) + ", \"initial\": [";
+        for (size_t i = 0; i < initial.size(); i++) o += (i ? ", " : "") + initial[i];
+        o += "], \"events\": [";
+        for (size_t i = 0; i < events.size(); i++) o += (i ? ", " : "") + events[i];
+        o += "], \"layout\": " + layout_json() + ", \"check\": " + check_json(ram) + "}";
+        return o;
+    }
+    void release() {
+        for (Element& e : addr)
+            if (e.h) vpi_release_handle(e.h), e.h = nullptr;
+        for (Mem& m : mems) m.release();
+        for (Mem& m : data) m.release();
+    }
+};
+
+static Cache icache() {
+    Cache c;
+    c.key = "l1i";
+    c.sets = 256;
+    c.ways = 2;
+    std::string tag = std::string(ICACHE) + "x_aq_ifu_icache_tag_array.x_aq_spsram_256x59.x_aq_f_spsram_256x59.";
+    c.addr.push_back(Element{tag + "addr_holding"});
+    if (!resolve(c.addr[0])) usage_error("no state element " + c.addr[0].name);
+    c.mems.emplace_back(tag + "ram2.mem", 256);  // way 0
+    c.mems.emplace_back(tag + "ram1.mem", 256);  // way 1
+    for (int w = 0; w < 2; w++) {
+        Way wy{0, w, 28, {}};
+        for (int b = 0; b < 28; b++) wy.tag.push_back({w, b});
+        c.way.push_back(wy);
+    }
+    for (int i = 0; i < 4; i++)
+        for (int k = 0; k < 4; k++)
+            c.data.emplace_back(std::string(ICACHE) + "x_aq_ifu_icache_data_array.x_aq_spsram_2048x32_" +
+                                    std::to_string(i) + ".x_aq_f_spsram_2048x32.ram" + std::to_string(k) + ".mem",
+                                2048);
+    c.set_shift = 3;
+    c.bytes.assign(2, {});
+    for (int w = 0; w < 2; w++)
+        for (int q = 0; q < 4; q++)
+            for (int j = 0; j < 4; j++)
+                for (int k = 0; k < 4; k++) {
+                    int i = w == 1 ? j : (j + 2) % 4;
+                    int b = w == 1 ? (i >= 2) : (i < 2);
+                    c.bytes[w].push_back({i * 4 + k, q * 2 + b});
+                }
+    return c;
+}
+
+static Cache dcache() {
+    Cache c;
+    c.key = "l1d";
+    c.sets = 64;
+    c.ways = 8;
+    for (int tb = 0; tb < 2; tb++)
+        for (int sb = 0; sb < 2; sb++) {
+            std::string ram = std::string(DCACHE) + "x_aq_dcache_tag_array_bank" + std::to_string(tb) +
+                              ".x_aq_spsram_64x58_bank" + std::to_string(sb) + ".x_aq_f_spsram_64x58.";
+            c.addr.push_back(Element{ram + "addr_holding"});
+            if (!resolve(c.addr.back())) usage_error("no state element " + c.addr.back().name);
+            for (int n = 0; n < 58; n++)
+                c.mems.emplace_back(ram + "RAM_DIN_VEC[" + std::to_string(n) + "].ram_instance.mem", 64);
+        }
+    for (int w = 0; w < 8; w++) {
+        int r = w / 2, h = w % 2, base = r * 58 + h * 29;
+        Way wy{r, base + 28, 0, {}};
+        for (int b = 0; b < 28; b++) wy.tag.push_back({base + b, 0});
+        c.way.push_back(wy);
+    }
+    return c;
+}
+
 // -- program ---------------------------------------------------------------
 
 // The program's bytes: a file, or with "-" a line on stdin with the size in
@@ -438,16 +706,27 @@ static int list_targets(const std::string& names_file) {
             continue;
         }
         if (vpi_get(vpiType, h) == vpiMemory) {
+            // 0.7.0: a memory is one target, its words named mem[0] to
+            // mem[depth-1] in a fault (the declared index of each).
             vpiHandle it = vpi_iterate(vpiMemoryWord, h);
+            int depth = 0, width = 0;
+            long lo = -1, hi = -1;
             while (vpiHandle w = it ? vpi_scan(it) : nullptr) {
                 std::string full_word = vpi_get_str(vpiFullName, w);
                 size_t lb = full_word.rfind('[');
                 if (lb == std::string::npos) usage_error("memory word without index: " + full_word);
-                std::string idx = full_word.substr(lb);
-                printf("%s\n {\"name\": \"%s%s\", \"width\": %d, \"kind\": \"memory_word\"}",
-                       first ? "" : ",", name.c_str(), idx.c_str(), vpi_get(vpiSize, w));
-                first = false;
+                long idx = strtol(full_word.c_str() + lb + 1, nullptr, 10);
+                if (depth == 0) width = vpi_get(vpiSize, w);
+                else if (vpi_get(vpiSize, w) != width) usage_error("memory words of two widths: " + name);
+                lo = depth == 0 || idx < lo ? idx : lo;
+                hi = depth == 0 || idx > hi ? idx : hi;
+                depth++;
+                vpi_release_handle(w);
             }
+            if (depth == 0 || lo != 0 || hi != depth - 1) usage_error("memory not indexed 0 to depth-1: " + name);
+            printf("%s\n {\"name\": \"%s\", \"width\": %d, \"kind\": \"memory\", \"depth\": %d}",
+                   first ? "" : ",", name.c_str(), width, depth);
+            first = false;
         } else {
             printf("%s\n {\"name\": \"%s\", \"width\": %d, \"kind\": \"flop\"}", first ? "" : ",",
                    name.c_str(), vpi_get(vpiSize, h));
@@ -696,6 +975,9 @@ struct Run {
     // 0.6.0, a run without a fault: --sp-min, the lowest x2 from fim_init
     // to the end; --ram-trace, the first and last read of each RAM word.
     bool sp_min = false, ram_trace = false;
+    // 0.7.0, a run without a fault: --cache-trace, each L1 line's valid
+    // bit and tag over the run (Caches).
+    bool cache_trace = false;
     // --diff-names FILE (a diagnosis, not used by HFIM): at each compared
     // checkpoint whose state differs, print on stderr which of the named
     // elements differ from the golden's, and which testbench fields.
@@ -859,6 +1141,7 @@ static std::string record(const Run& run, const End& end, const Bench& b, const 
         if (fault.applied)
             o += ", \"before\": " + json_str(words_hex(fault.before)) + ", \"after\": " + json_str(words_hex(fault.after)) +
                  ", \"reapplied\": " + std::to_string(fault.reapplied) + ", \"instret\": " + std::to_string(fault.instret);
+        if (fault.applied && !fault.cache_line.empty()) o += ", \"cache_line\": " + fault.cache_line;
         // 0.5.0, last: whether the run's whole state at its end is the
         // golden's at the golden's end (PROTOCOL.md, State at the end).
         o += std::string(", \"state_equal_at_end\": ") + (equal ? "true" : "false") + "}";
@@ -987,6 +1270,21 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         if (pg[w] < 0) pg[w] = c;
         pg[w + 1] = c;
     };
+
+    // --cache-trace: the line state of both L1 caches from reset; a fault
+    // in a word of the I-cache's data array: the line it is in.
+    std::vector<Cache> caches;
+    if (run.cache_trace) {
+        caches.push_back(icache());
+        caches.push_back(dcache());
+        for (Cache& c : caches) c.start();
+    }
+    Cache fcache;
+    int fset = -1, fway = -1, fbyte = -1;
+    if (fault.on && !fault.mem && fault.el.name.compare(0, strlen(ICACHE), ICACHE) == 0) {
+        fcache = icache();
+        if (!fcache.line_of(fault.el.name, fset, fway, fbyte)) fset = -1;
+    }
 
     uint32_t zero[4] = {0, 0, 0, 0};
     while (cycle < max_cycles) {
@@ -1150,8 +1448,20 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
 
         // The fault is written after this edge: an instruction the edge
         // retires precedes it (fault.instret counts it, 0.5.0).
-        if (fault.on && !fault.mem && cycle >= fault.cycle && (fault.model != BITFLIP || cycle == fault.cycle))
+        for (Cache& c : caches) c.poll(cycle);
+        if (fault.on && !fault.mem && cycle >= fault.cycle && (fault.model != BITFLIP || cycle == fault.cycle)) {
             apply(fault, top, b.instret + (retire ? 1 : 0));
+            if (fset >= 0 && fault.cache_line.empty()) {
+                // The line's state as the fault finds it (a data word
+                // changes no tag).
+                uint64_t t;
+                bool v = fcache.read(fset, fway, t, true);
+                fault.cache_line = "{\"cache\": \"l1i\", \"set\": " + std::to_string(fset) + ", \"way\": " +
+                                   std::to_string(fway) + ", \"line\": " + std::to_string(fset * fcache.ways + fway) +
+                                   ", \"byte\": " + std::to_string(fbyte) + ", \"valid\": " + (v ? "true" : "false") +
+                                   ", \"tag\": " + json_str(hex64(t)) + "}";
+            }
+        }
 
         if (retire) {
             b.instret++;
@@ -1316,6 +1626,14 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
                 }
         golden += "]}";
     }
+    if (run.cache_trace) {
+        golden += ", \"cache_trace\": {";
+        for (size_t i = 0; i < caches.size(); i++)
+            golden += (i ? ", " : "") + json_str(caches[i].key) + ": " + caches[i].json(b.ram);
+        golden += "}";
+    }
+    for (Cache& c : caches) c.release();
+    fcache.release();
     for (Element& e : ports) vpi_release_handle(e.h);
     for (size_t r = 1; r < gpr.size(); r++)
         if (gpr[r].h) vpi_release_handle(gpr[r].h);
@@ -1335,7 +1653,7 @@ static void golden_end(Run& run) {
         return;
     }
     Run g = run;
-    g.read_trace = g.gprs = g.trace_retire = g.sp_min = g.ram_trace = false;
+    g.read_trace = g.gprs = g.trace_retire = g.sp_min = g.ram_trace = g.cache_trace = false;
     g.diff_names.clear();
     Fault none;
     Sim m;
@@ -1414,6 +1732,7 @@ int main(int argc, char** argv) {
         else if (a == "--read-trace") run.read_trace = true;
         else if (a == "--sp-min") run.sp_min = true;
         else if (a == "--ram-trace") run.ram_trace = true;
+        else if (a == "--cache-trace") run.cache_trace = true;
         else if (a == "--checkpoints-out") run.checkpoints_out = next();
         else if (a == "--checkpoint-count") {
             long long n = atoll(next().c_str());
@@ -1438,6 +1757,8 @@ int main(int argc, char** argv) {
     if (run.early_stop && checkpoints.empty()) usage_error("--early-stop compares with --checkpoints");
     if ((run.sp_min || run.ram_trace) && (batch_mode || fault.on || !checkpoints.empty()))
         usage_error("--sp-min and --ram-trace measure a run without a fault from reset (the golden)");
+    if (run.cache_trace && (batch_mode || fault.on || !checkpoints.empty()))
+        usage_error("--cache-trace measures a run without a fault from reset (the golden)");
     if (run.gprs && !checkpoints.empty())
         usage_error("--gprs reads the registers at the end: no --checkpoints (a cut run never gets there)");
 
