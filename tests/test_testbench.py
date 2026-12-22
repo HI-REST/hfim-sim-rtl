@@ -2,13 +2,15 @@
 # SPDX-License-Identifier: MIT
 """The testbenches of a built prefix (HFIM_SIM_RTL=<prefix>, the native form's
 root): the read trace, state_equal_at_end, fault.instret and the
-propagation of a written flop (0.5.0). HFIM's own tests (tests/test_rtl_*.py
+propagation of a written flop (0.5.0); memory faults, sp_min, the RAM read
+trace and the target list's kind and arch_reg (0.6.0). HFIM's own tests (tests/test_rtl_*.py
 in hfim) cover the rest of the contract.
 
     HFIM_SIM_RTL=<prefix> python3 -m pytest tests
 
 `sum.hex` is the PicoRV32 program of the README (741 cycles, a0 the
-accumulator); `sum_riscv64.elf` is HFIM's `sum` built for the openC906
+accumulator); `sum_riscv32.elf` is HFIM's `sum` for PicoRV32 (851 cycles,
+`result` at 0x2e4); `sum_riscv64.elf` is HFIM's `sum` built for the openC906
 design (1702 cycles, a3 = x13 the accumulator, `result` at 0x80000250).
 """
 import json
@@ -166,3 +168,166 @@ def test_c906_a_flipped_register_is_what_the_next_cycle_reads():
     res = {c: (r["observed"]["0x80000250"], r["fault"]["state_equal_at_end"]) for c, r in out.items()}
     assert res == {1173: ("9b000000", True), 1174: ("ab000000", False), 1187: ("ab000000", False),
                    1188: ("9b000000", True), 1190: ("9b000000", True)}
+
+
+# -- memory faults (0.6.0) ---------------------------------------------------
+# HFIM's sum, built for each design: PicoRV32 (sum_riscv32.elf: data[] at
+# 0x264, `result` at 0x2e4, written once at the end; fim_init 0x30) and
+# openC906 (sum_riscv64.elf: data[] at 0x800001d0, `result` at 0x80000250).
+
+PICO_SUM = [str(Path(PREFIX) / "bin" / "hfim-rtl-picorv32"), "--program", str(HERE / "sum_riscv32.elf"),
+            "--max-cycles", "8510", "--init-addr", "0x30", "--observe", "0x2e4:4"]
+SUM = {"picorv32": (PICO_SUM, 0x264, 0x2e4, "0x2e4"), "c906": (C906, 0x800001d0, 0x80000250, "0x80000250")}
+
+
+def batch(cmd, lines, *args):
+    p = subprocess.run(cmd + ["--batch"] + list(args), input="\n".join(lines) + "\n", capture_output=True,
+                       text=True, check=True)
+    return p.stdout.splitlines()
+
+
+@pytest.mark.parametrize("design", ["picorv32", "c906"])
+def test_a_flip_in_a_data_word_before_its_load_is_an_sdc(design):
+    """data[0] (3) with bit 4 flipped after fim_init and before the loop
+    loads it: the sum is 0x9b + 0x10. The same flip after its last load is
+    masked, but the RAM keeps it (state_equal_at_end false)."""
+    cmd, data, result, key = SUM[design]
+    g = rec(cmd, "--ram-trace")
+    first, last = next((f, l) for a, f, l in g["ram_trace"]["reads"] if a <= data < a + g["ram_trace"]["word"])
+    early = rec(cmd, "--fault", f"memory:{hex(data)}:4:4:{g['fim_init_cycle']}:bitflip")
+    late = rec(cmd, "--fault", f"memory:{hex(data)}:4:4:{last}:bitflip")
+    assert g["fim_init_cycle"] < first
+    assert {k: early["fault"][k] for k in ("target", "address", "size", "bits", "width", "applied", "before",
+                                           "after", "reapplied")} == \
+        {"target": "memory", "address": hex(data), "size": 4, "bits": [4], "width": 32, "applied": True,
+         "before": "0x3", "after": "0x13", "reapplied": 0}
+    assert early["observed"][key] == "ab000000" and early["fault"]["state_equal_at_end"] is False
+    assert late["observed"][key] == "9b000000" and late["fault"]["state_equal_at_end"] is False
+
+
+@pytest.mark.parametrize("design", ["picorv32", "c906"])
+def test_a_stuck_at_holds_over_the_programs_later_write(design):
+    """`result` is written once, at the end. Stuck at 1 from just after
+    fim_init (openC906's write buffer puts the startup's zeroing of .bss on
+    the bus at fim_init's cycle: one write more), bit 2 (0 in 0x9b) is forced again after that write: 0x9f, one reapply. In
+    an 8-byte access whose other half the store does not touch, a stuck bit
+    there needs none, and the stored half still gets its bit forced. A bit
+    flip there is overwritten: masked with the golden's state. (The other
+    half: PicoRV32 data[31] = 5, bit 0 already 1; openC906 the zero padding
+    after `result`, bit 1.)"""
+    cmd, data, result, key = SUM[design]
+    init = rec(cmd)["fim_init_cycle"] + 20
+    one = rec(cmd, "--fault", f"memory:{hex(result)}:4:2:{init}:stuck1")
+    assert (one["observed"][key], one["fault"]["reapplied"]) == ("9f000000", 1)
+    zero = rec(cmd, "--fault", f"memory:{hex(result)}:4:0:{init}:stuck0")
+    assert (zero["observed"][key], zero["fault"]["reapplied"]) == ("9a000000", 1)
+    base = result & ~7
+    off = 8 * (result - base)          # result's bit 0 in the 8-byte access
+    other = 0 if off else 33           # a bit of the other, unstored half
+    half = rec(cmd, "--fault", f"memory:{hex(base)}:8:{other}:{init}:stuck1")
+    assert (half["observed"][key], half["fault"]["reapplied"]) == ("9b000000", 0)
+    both = rec(cmd, "--fault", f"memory:{hex(base)}:8:{other},{off + 2}:{init}:stuck1")
+    assert (both["observed"][key], both["fault"]["reapplied"]) == ("9f000000", 1)
+    flip = rec(cmd, "--fault", f"memory:{hex(result)}:4:2:{init}:bitflip")
+    assert (flip["observed"][key], flip["fault"]["state_equal_at_end"]) == ("9b000000", True)
+
+
+@pytest.mark.parametrize("design", ["picorv32", "c906"])
+def test_a_bad_memory_fault_is_an_error_line_and_the_batch_goes_on(design):
+    cmd, data, result, key = SUM[design]
+    top = 0x20000 if design == "picorv32" else 0x84000000
+    bad = {f"memory:{hex(data + 2)}:4:1:10:bitflip": "not aligned",
+           f"memory:{hex(top)}:4:1:10:bitflip": "outside the RAM",
+           f"memory:{hex(top - 4)}:8:1:10:bitflip": "not aligned",
+           f"memory:{hex(data)}:3:1:10:bitflip": "size must be",
+           f"memory:{hex(data)}:4:32:10:bitflip": "outside the access",
+           f"memory:{hex(data)}:4:3,3:10:bitflip": "named twice",
+           f"memory:{hex(data)}:4::10:bitflip": "must be a list",
+           f"memory:{hex(data)}:4:3": "memory:ADDR:SIZE:BITS:CYCLE:MODEL",
+           "nope:1:2": "TARGET:BIT:CYCLE:MODEL or memory:"}
+    good = f"memory:{hex(data)}:4:4:10:bitflip"
+    out = [json.loads(l) for l in batch(cmd, list(bad) + [good])]
+    for (line, why), r in zip(bad.items(), out):
+        assert r["line"] == line and why in r["error"] and "status" not in r, r
+    assert out[-1]["status"] == "completed" and out[-1]["fault"]["applied"]
+    p = subprocess.run(cmd + ["--fault", f"memory:{hex(top)}:4:1:10:bitflip"], capture_output=True, text=True)
+    assert p.returncode == 2 and "outside the RAM" in p.stderr
+
+
+@pytest.mark.parametrize("design", ["picorv32", "c906"])
+def test_memory_faults_are_the_same_in_every_mode(design, tmp_path):
+    """Batch and one-fault, from reset and from checkpoints, with and without
+    early stop. A flip the program overwrites (the word fim_init stores at
+    12(sp)) is cut; one in a word nobody
+    reads or writes (on openC906 a page the program never writes) never
+    is, and its state at the end differs from the golden's."""
+    cmd, data, result, key = SUM[design]
+    ck = tmp_path / "ck"
+    run(cmd, "--checkpoints-out", str(ck))
+    g = rec(cmd, "--sp-min")
+    init, sp = g["fim_init_cycle"], int(g["sp_min"], 16)
+    unused = 0x10000 if design == "picorv32" else 0x80100000
+    faults = [f"memory:{hex(data)}:4:4:{init}:bitflip", f"memory:{hex(result)}:4:2:{init + 5}:stuck1",
+              f"memory:{hex(unused)}:8:5,60:{init}:bitflip", f"memory:{hex(sp + 12)}:4:3:{init - 5}:bitflip",
+              f"memory:{hex(result)}:4:7:{g['cycles'] - 60}:bitflip", f"memory:{hex(data)}:1:0:5:stuck0"]
+    alone = [run(cmd, "--fault", f)[0] for f in faults]
+    assert batch(cmd, faults) == alone
+    strip = lambda s: re.sub(r', "checkpoint": \{[^}]*\}', "", s)  # noqa: E731
+    for extra in ([], ["--early-stop", "16"]):
+        assert [strip(s) for s in batch(cmd, faults, "--checkpoints", str(ck), *extra)] == alone
+    cut = [json.loads(s) for s in batch(cmd, faults, "--checkpoints", str(ck), "--early-stop", "64")]
+    assert cut[3]["checkpoint"]["cut"] is not None and cut[3]["fault"]["state_equal_at_end"] is True
+    assert cut[2]["checkpoint"]["cut"] is None and cut[2]["fault"]["state_equal_at_end"] is False
+
+
+@pytest.mark.parametrize("design", ["picorv32", "c906"])
+def test_sp_min_and_ram_trace(design):
+    """sp_min is the lowest sp from fim_init on (fim_init's frame, 16 bytes
+    below main's); the RAM trace lists the words read, the result word at
+    the end (--observe), and a fault in any word at or after its last read,
+    or in a word not listed, changes no output."""
+    cmd, data, result, key = SUM[design]
+    g = rec(cmd, "--sp-min", "--ram-trace")
+    top = 0x20000 if design == "picorv32" else 0x80004260
+    assert int(g["sp_min"], 16) == top - 32
+    plain = rec(cmd)
+    assert {k: v for k, v in g.items() if k not in ("sp_min", "ram_trace")} == plain
+    tr = g["ram_trace"]
+    reads = {a: (f, l) for a, f, l in tr["reads"]}
+    assert reads[result & ~(tr["word"] - 1)] == (g["cycles"], g["cycles"])
+    assert sorted(reads) == [a for a, f, l in tr["reads"]] and all(f <= l for f, l in reads.values())
+    faults = [f"memory:{hex(a)}:1:{(a // 4) % 8}:{l}:bitflip" for a, (f, l) in reads.items() if l < g["cycles"]]
+    faults += [f"memory:{hex(a + tr['word'])}:1:0:{g['fim_init_cycle']}:bitflip" for a in reads
+               if a + tr["word"] not in reads][:20]
+    end = {k: v for k, v in plain.items() if k != "fault"}
+    for r in map(json.loads, batch(cmd, faults)):
+        assert r["fault"]["applied"] and same_end(r, end), r["fault"]
+    for opt in (["--sp-min"], ["--ram-trace"]):
+        p = subprocess.run(cmd + opt + ["--fault", f"memory:{hex(data)}:4:4:10:bitflip"], capture_output=True)
+        assert p.returncode == 2
+
+
+def test_every_target_is_a_flop_and_picorv32_names_its_registers():
+    for design in ("picorv32", "c906"):
+        targets = json.load(open(Path(PREFIX) / "share" / design / "targets.json"))
+        assert {t["kind"] for t in targets} == {"flop"}
+        assert {k for t in targets for k in t} <= {"name", "width", "kind", "arch_reg", "dead", "dead_bits"}
+        regs = {t["arch_reg"]: t["name"] for t in targets if "arch_reg" in t}
+        assert sorted(regs) == sorted(f"x{n}" for n in range(1, 32))
+        if design == "picorv32":
+            assert regs == {f"x{n}": f"cpuregs[{n}]" for n in range(1, 32)}
+
+
+def test_c906_a_fault_in_code_the_icache_holds_does_not_act_a_data_fault_does():
+    """The template's caches: I-cache on, D-cache off. The loop's line
+    (0x80000050) is filled once, at cycle 1132: a flip of its c.addw
+    (a3 -> a2) before the fill is an sdc, after it masked. data[22]'s line
+    is read from the RAM at every load (1499 to 1541): a flip after the
+    line's first read still reaches the sum."""
+    g = rec(C906, "--ram-trace")
+    reads = {a: (f, l) for a, f, l in g["ram_trace"]["reads"]}
+    assert reads[0x80000050] == (1132, 1132) and reads[0x80000220] == (1499, 1541)
+    obs = {c: rec(C906, "--fault", f"memory:0x80000058:2:2:{c}:bitflip")["observed"]["0x80000250"]
+           for c in (1100, 1300, 1600)}
+    assert obs == {1100: "55020080", 1300: "9b000000", 1600: "9b000000"}
+    assert rec(C906, "--fault", "memory:0x80000228:4:4:1505:bitflip")["observed"]["0x80000250"] == "ab000000"

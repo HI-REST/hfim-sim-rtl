@@ -44,8 +44,11 @@ cp "$WORK/obj/hfim-rtl-picorv32" "$PREFIX/bin/"
 # The targets Yosys finds dead with these parameters (no -G above: the
 # defaults, as designs/picorv32/tb_env.v) are tagged "dead": "param" from the
 # committed designs/picorv32/dead.txt (scripts/dead_elements.sh).
+# x1..x31 are tagged with their name ("arch_reg": "x10", arch_regs.txt), as
+# the C906's.
 "$PREFIX/bin/hfim-rtl-picorv32" --list-targets "$WORK/state_elements.txt" \
     | python3 scripts/exclude.py --json designs/picorv32/exclude.txt \
+    | python3 scripts/arch_regs.py designs/picorv32/arch_regs.txt \
     | python3 scripts/dead.py tag designs/picorv32/dead.txt \
     > "$PREFIX/share/picorv32/targets.json"
 cp designs/picorv32/picorv32.v designs/picorv32/COPYING "$PREFIX/share/picorv32/"

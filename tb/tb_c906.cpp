@@ -31,6 +31,13 @@
 //   hfim-rtl-c906 --list-targets <names file>
 //
 // Cycle 0 is the first rising edge with rst_b high (after 16 reset cycles).
+//
+// A memory fault (0.6.0), --fault memory:ADDR:SIZE:BITS:CYCLE:MODEL, changes
+// bits of the testbench's RAM: SIZE bytes at ADDR, read, changed and written
+// back after the rising edge of CYCLE and its write beat; a stuck-at is
+// forced again after every later write beat into those bytes. --sp-min and
+// --ram-trace add the golden's lowest sp and the RAM words it read to a
+// fault-free record.
 
 #include "Vc906_top.h"
 #include "verilated.h"
@@ -40,6 +47,7 @@
 
 #include <elf.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -209,6 +217,12 @@ enum Model { BITFLIP, STUCK0, STUCK1 };
 
 struct Fault {
     bool on = false;
+    // A memory fault (0.6.0): SIZE bytes of the RAM at `addr`, the bits
+    // `bits` of that little-endian access (`mask`).
+    bool mem = false;
+    uint64_t addr = 0, mask = 0;
+    int size = 0;
+    std::vector<int> bits;
     Element el;
     int bit = 0;
     long long cycle = 0;
@@ -220,17 +234,62 @@ struct Fault {
     long long instret = -1;   // instructions retired when it was first written
 };
 
-static Fault parse_fault(const std::string& spec) {
-    // TARGET:BIT:CYCLE:MODEL, the target may itself hold no ':'.
+// A whole field as an unsigned number (0x hex or decimal), or false.
+static bool parse_u64(const std::string& v, uint64_t& out) {
+    if (v.empty() || v[0] == '-' || v[0] == '+' || v[0] == ' ') return false;
+    char* end = nullptr;
+    errno = 0;
+    out = strtoull(v.c_str(), &end, 0);
+    return errno == 0 && end != v.c_str() && *end == '\0';
+}
+
+// memory:ADDR:SIZE:BITS (the fields before CYCLE:MODEL), checked against
+// the RAM [ram_base, ram_base + ram_bytes).
+static void parse_memory(Fault& f, const std::vector<std::string>& parts, uint64_t ram_base, uint64_t ram_bytes) {
+    uint64_t size = 0;
+    if (!parse_u64(parts[1], f.addr)) throw BadFault("memory fault address must be a number, got " + parts[1]);
+    if (!parse_u64(parts[2], size) || (size != 1 && size != 2 && size != 4 && size != 8))
+        throw BadFault("memory fault size must be 1, 2, 4 or 8, got " + parts[2]);
+    f.size = (int)size;
+    if (f.addr % size)
+        throw BadFault("memory fault address " + hex64(f.addr) + " is not aligned to its size " + parts[2]);
+    if (f.addr < ram_base || f.addr + size > ram_base + ram_bytes || f.addr + size < f.addr)
+        throw BadFault("memory fault " + hex64(f.addr) + ":" + parts[2] + " is outside the RAM " + hex64(ram_base) +
+                       "-" + hex64(ram_base + ram_bytes - 1));
+    std::stringstream bs(parts[3]);
+    std::string b;
+    while (std::getline(bs, b, ',')) {
+        uint64_t v = 0;
+        if (!parse_u64(b, v) || v >= 8 * size)
+            throw BadFault("memory fault bit " + b + " outside the access (0-" + std::to_string(8 * size - 1) + ")");
+        if (f.mask & (1ull << v)) throw BadFault("memory fault bit " + b + " named twice");
+        f.mask |= 1ull << v;
+        f.bits.push_back((int)v);
+    }
+    if (f.bits.empty() || parts[3].back() == ',') throw BadFault("memory fault bits must be a list such as 3 or 3,17");
+}
+
+static Fault parse_fault(const std::string& spec, uint64_t ram_base, uint64_t ram_bytes) {
+    // TARGET:BIT:CYCLE:MODEL, the target may itself hold no ':'; or
+    // memory:ADDR:SIZE:BITS:CYCLE:MODEL (0.6.0).
     Fault f;
     std::vector<std::string> parts;
     std::stringstream ss(spec);
     std::string p;
     while (std::getline(ss, p, ':')) parts.push_back(p);
-    if (parts.size() != 4) throw BadFault("--fault is TARGET:BIT:CYCLE:MODEL, got " + spec);
+    if (!parts.empty() && parts[0] == "memory") {
+        if (parts.size() != 6) throw BadFault("a memory fault is memory:ADDR:SIZE:BITS:CYCLE:MODEL, got " + spec);
+        f.mem = true;
+        parse_memory(f, parts, ram_base, ram_bytes);
+        parts.erase(parts.begin() + 1, parts.begin() + 3);  // memory:BITS:CYCLE:MODEL
+    } else if (parts.size() != 4) {
+        throw BadFault("--fault is TARGET:BIT:CYCLE:MODEL or memory:ADDR:SIZE:BITS:CYCLE:MODEL, got " + spec);
+    }
     f.on = true;
-    f.el.name = parts[0];
-    f.bit = atoi(parts[1].c_str());
+    if (!f.mem) {
+        f.el.name = parts[0];
+        f.bit = atoi(parts[1].c_str());
+    }
     f.cycle = atoll(parts[2].c_str());
     if (parts[3] == "bitflip") f.model = BITFLIP;
     else if (parts[3] == "stuck0") f.model = STUCK0;
@@ -239,6 +298,33 @@ static Fault parse_fault(const std::string& spec) {
     f.model_name = parts[3] == "bitflip" ? "bitflip" : parts[3] == "stuck0" ? "stuck0" : "stuck1";
     if (f.cycle < 0) throw BadFault("fault cycle must be >= 0");
     return f;
+}
+
+// The access of a memory fault, little-endian, as the words words_hex prints.
+static std::vector<uint32_t> access_words(uint64_t v, int size) {
+    std::vector<uint32_t> w(size > 4 ? 2 : 1);
+    w[0] = (uint32_t)v;
+    if (size > 4) w[1] = (uint32_t)(v >> 32);
+    return w;
+}
+
+// Apply a memory fault to the RAM bytes `ram` (the access's first byte at
+// ram[0]): at its cycle (`first`), or again after a store into its bytes
+// (a stuck-at; counted when a bit had to be forced).
+static void apply_memory(Fault& f, uint8_t* ram, bool first) {
+    uint64_t v = 0;
+    for (int i = 0; i < f.size; i++) v |= (uint64_t)ram[i] << (8 * i);
+    uint64_t n = f.model == BITFLIP ? v ^ f.mask : f.model == STUCK0 ? v & ~f.mask : v | f.mask;
+    if (first) f.before = access_words(v, f.size);
+    else if (n == v) return;
+    else f.reapplied++;
+    for (int i = 0; i < f.size; i++) ram[i] = (uint8_t)(n >> (8 * i));
+    if (first) {
+        uint64_t r = 0;
+        for (int i = 0; i < f.size; i++) r |= (uint64_t)ram[i] << (8 * i);
+        f.after = access_words(r, f.size);
+        f.applied = true;
+    }
 }
 
 static void apply(Fault& f, Vc906_top* top, long long instret) {
@@ -607,6 +693,9 @@ struct Run {
     std::vector<Observe> observe;
     bool read_trace = false;
     bool gprs = false, trace_retire = false;
+    // 0.6.0, a run without a fault: --sp-min, the lowest x2 from fim_init
+    // to the end; --ram-trace, the first and last read of each RAM word.
+    bool sp_min = false, ram_trace = false;
     // --diff-names FILE (a diagnosis, not used by HFIM): at each compared
     // checkpoint whose state differs, print on stderr which of the named
     // elements differ from the golden's, and which testbench fields.
@@ -693,7 +782,7 @@ struct Sim {
 };
 
 static void resolve_fault(Fault& fault) {
-    if (!fault.on) return;
+    if (!fault.on || fault.mem) return;
     if (!resolve(fault.el)) throw BadFault("no state element " + fault.el.name);
     if (fault.bit < 0 || fault.bit >= fault.el.width)
         throw BadFault("bit " + std::to_string(fault.bit) + " outside " + fault.el.name + " (width " +
@@ -722,7 +811,7 @@ static const char* cause_name(unsigned v) {
 
 static std::string record(const Run& run, const End& end, const Bench& b, const Fault& fault,
                           const std::string& gprs, const std::string& checkpoint, const std::vector<bool>& read,
-                          int equal) {
+                          int equal, const std::string& golden) {
     auto num = [](long long v) { return v < 0 ? std::string("null") : std::to_string(v); };
     std::string o = "{\"protocol\": " + std::to_string(PROTOCOL) + ", \"status\": " + json_str(end.status);
     o += ", \"crash_reason\": " + (end.crash_reason.empty() ? std::string("null") : json_str(end.crash_reason));
@@ -753,9 +842,20 @@ static std::string record(const Run& run, const End& end, const Bench& b, const 
     if (!fault.on) {
         o += "null";
     } else {
-        o += "{\"target\": " + json_str(fault.el.name) + ", \"bit\": " + std::to_string(fault.bit) +
-             ", \"cycle\": " + std::to_string(fault.cycle) + ", \"model\": " + json_str(fault.model_name) +
-             ", \"width\": " + std::to_string(fault.el.width) + ", \"applied\": " + (fault.applied ? "true" : "false");
+        if (fault.mem) {
+            // 0.6.0: a fault in the RAM (PROTOCOL.md, Memory faults).
+            std::string bits;
+            for (int v : fault.bits) bits += (bits.empty() ? "" : ", ") + std::to_string(v);
+            o += "{\"target\": \"memory\", \"address\": " + json_str(hex64(fault.addr)) +
+                 ", \"size\": " + std::to_string(fault.size) + ", \"bits\": [" + bits + "]" +
+                 ", \"cycle\": " + std::to_string(fault.cycle) + ", \"model\": " + json_str(fault.model_name) +
+                 ", \"width\": " + std::to_string(8 * fault.size);
+        } else {
+            o += "{\"target\": " + json_str(fault.el.name) + ", \"bit\": " + std::to_string(fault.bit) +
+                 ", \"cycle\": " + std::to_string(fault.cycle) + ", \"model\": " + json_str(fault.model_name) +
+                 ", \"width\": " + std::to_string(fault.el.width);
+        }
+        o += std::string(", \"applied\": ") + (fault.applied ? "true" : "false");
         if (fault.applied)
             o += ", \"before\": " + json_str(words_hex(fault.before)) + ", \"after\": " + json_str(words_hex(fault.after)) +
                  ", \"reapplied\": " + std::to_string(fault.reapplied) + ", \"instret\": " + std::to_string(fault.instret);
@@ -764,6 +864,7 @@ static std::string record(const Run& run, const End& end, const Bench& b, const 
         o += std::string(", \"state_equal_at_end\": ") + (equal ? "true" : "false") + "}";
     }
     if (run.read_trace) o += ", \"read_trace\": " + trace_json(read);
+    o += golden;
     if (!checkpoint.empty()) o += ", \"checkpoint\": " + checkpoint;
     o += "}";
     return o;
@@ -865,6 +966,27 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         // this run's last cycle is not how this run ends.
         if (fault.model == BITFLIP && run.ck_end.cycle < max_cycles) compare_left = run.early_stop;
     }
+
+    // --sp-min: x2 through the register file; --ram-trace: the first and
+    // last cycle each 8-byte RAM word was read, kept per 4 KiB page as the
+    // pages are read (a whole 64 MiB array would be 128 MiB of counters).
+    Element sp;
+    uint64_t sp_low = 0;
+    bool sp_have = false;
+    if (run.sp_min) {
+        char nb[256];
+        snprintf(nb, sizeof nb, GPR_FMT, 2);
+        sp.name = nb;
+        if (!resolve(sp)) usage_error(std::string("--sp-min: no state element ") + nb);
+    }
+    std::vector<std::vector<int64_t>> ram_reads(run.ram_trace ? RAM_BYTES / PAGE : 0);
+    auto ram_read = [&](uint64_t off, long long c) {
+        std::vector<int64_t>& pg = ram_reads[off / PAGE];
+        if (pg.empty()) pg.assign(2 * PAGE / 8, -1);
+        size_t w = 2 * (off % PAGE / 8);
+        if (pg[w] < 0) pg[w] = c;
+        pg[w + 1] = c;
+    };
 
     uint32_t zero[4] = {0, 0, 0, 0};
     while (cycle < max_cycles) {
@@ -1028,7 +1150,7 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
 
         // The fault is written after this edge: an instruction the edge
         // retires precedes it (fault.instret counts it, 0.5.0).
-        if (fault.on && cycle >= fault.cycle && (fault.model != BITFLIP || cycle == fault.cycle))
+        if (fault.on && !fault.mem && cycle >= fault.cycle && (fault.model != BITFLIP || cycle == fault.cycle))
             apply(fault, top, b.instret + (retire ? 1 : 0));
 
         if (retire) {
@@ -1044,6 +1166,11 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         bool done = false;
         if (r) {
             Burst& cur = b.rq.front();
+            if (run.ram_trace) {
+                // The beat's 16-byte line, driven after the last edge.
+                uint64_t a = beat_addr(cur) & ~15ull;
+                if (in_ram(a)) ram_read(a - RAM_BASE, cycle), ram_read(a - RAM_BASE + 8, cycle);
+            }
             if (cur.beat++ == cur.len) b.rq.pop_front();
             b.reads++;
         }
@@ -1052,6 +1179,15 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
             Burst& cur = b.wq.front();
             done = write_line(b, cur, wdata, wstrb, end);
             b.writes++;
+            // A stuck-at memory fault is forced again after a write beat
+            // into any byte of its access, before anything reads it.
+            if (fault.mem && fault.applied && fault.model != BITFLIP) {
+                uint64_t a = beat_addr(cur) & ~15ull;
+                bool hit = false;
+                for (int i = 0; i < 16; i++)
+                    hit = hit || ((wstrb & (1u << i)) && a + i >= fault.addr && a + i < fault.addr + fault.size);
+                if (hit) apply_memory(fault, b.ram.data() + (fault.addr - RAM_BASE), false);
+            }
             if (cur.beat++ == cur.len || wlast) {
                 b.bq.push_back(cur);
                 b.wq.pop_front();
@@ -1059,6 +1195,19 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         }
         if (aw) b.wq.push_back(naw);
         if (bh) b.bq.pop_front();
+        // A memory fault: after the edge and its write beat, before the
+        // slave drives the next read data. Its page joins the RAM a
+        // checkpoint and state_equal_at_end compare.
+        if (fault.mem && cycle == fault.cycle) {
+            apply_memory(fault, b.ram.data() + (fault.addr - RAM_BASE), true);
+            fault.instret = b.instret;
+            b.dirty[(fault.addr - RAM_BASE) / PAGE] = 1;
+        }
+        if (run.sp_min && cycle >= 0 && (init_addr < 0 || b.fim_init_cycle >= 0)) {
+            std::vector<uint32_t> v = read_words(sp);
+            uint64_t x = ((uint64_t)v[1] << 32) | v[0];
+            if (!sp_have || x < sp_low) sp_low = x, sp_have = true;
+        }
         if (done) break;
 
         // What the slave drives until the next edge.
@@ -1146,10 +1295,31 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         gprs = gprs_json(gpr);
         for (int r = 1; r < 32; r++) vpi_release_handle(gpr[r].h);
     }
+    std::string golden;
+    if (run.sp_min) {
+        golden += ", \"sp_min\": " + (sp_have ? json_str(hex64(sp_low)) : std::string("null"));
+        vpi_release_handle(sp.h);
+    }
+    if (run.ram_trace) {
+        // The --observe bytes are read at the end.
+        for (const Observe& ob : run.observe)
+            for (uint64_t o = (ob.addr - RAM_BASE) & ~7ull; o < ob.addr - RAM_BASE + ob.size; o += 8)
+                ram_read(o, end.cycle);
+        golden += ", \"ram_trace\": {\"word\": 8, \"reads\": [";
+        bool first = true;
+        for (size_t p = 0; p < ram_reads.size(); p++)
+            for (size_t w = 0; w < ram_reads[p].size(); w += 2)
+                if (ram_reads[p][w] >= 0) {
+                    golden += (first ? "[" : ", [") + std::to_string(RAM_BASE + p * PAGE + w / 2 * 8) + ", " +
+                              std::to_string(ram_reads[p][w]) + ", " + std::to_string(ram_reads[p][w + 1]) + "]";
+                    first = false;
+                }
+        golden += "]}";
+    }
     for (Element& e : ports) vpi_release_handle(e.h);
     for (size_t r = 1; r < gpr.size(); r++)
         if (gpr[r].h) vpi_release_handle(gpr[r].h);
-    return record(run, end, b, fault, gprs, ck, read, equal);
+    return record(run, end, b, fault, gprs, ck, read, equal, golden);
 }
 
 // The golden's end a fault run is compared with: the checkpoint file's
@@ -1165,7 +1335,7 @@ static void golden_end(Run& run) {
         return;
     }
     Run g = run;
-    g.read_trace = g.gprs = g.trace_retire = false;
+    g.read_trace = g.gprs = g.trace_retire = g.sp_min = g.ram_trace = false;
     g.diff_names.clear();
     Fault none;
     Sim m;
@@ -1185,7 +1355,7 @@ static int batch(const Run& run) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         std::string o;
         try {
-            Fault fault = parse_fault(line);
+            Fault fault = parse_fault(line, RAM_BASE, RAM_BYTES);
             Sim m;
             try {
                 resolve_fault(fault);
@@ -1236,12 +1406,14 @@ int main(int argc, char** argv) {
             run.observe.push_back(o);
         } else if (a == "--fault") {
             try {
-                fault = parse_fault(next());
+                fault = parse_fault(next(), RAM_BASE, RAM_BYTES);
             } catch (const BadFault& e) {
                 usage_error(e.what());
             }
         } else if (a == "--batch") batch_mode = true;
         else if (a == "--read-trace") run.read_trace = true;
+        else if (a == "--sp-min") run.sp_min = true;
+        else if (a == "--ram-trace") run.ram_trace = true;
         else if (a == "--checkpoints-out") run.checkpoints_out = next();
         else if (a == "--checkpoint-count") {
             long long n = atoll(next().c_str());
@@ -1264,6 +1436,8 @@ int main(int argc, char** argv) {
     if (!checkpoints.empty() && run.read_trace)
         usage_error("--checkpoints starts a run from a checkpoint: no --read-trace");
     if (run.early_stop && checkpoints.empty()) usage_error("--early-stop compares with --checkpoints");
+    if ((run.sp_min || run.ram_trace) && (batch_mode || fault.on || !checkpoints.empty()))
+        usage_error("--sp-min and --ram-trace measure a run without a fault from reset (the golden)");
     if (run.gprs && !checkpoints.empty())
         usage_error("--gprs reads the registers at the end: no --checkpoints (a cut run never gets there)");
 
