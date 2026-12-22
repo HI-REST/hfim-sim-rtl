@@ -4,16 +4,19 @@
 # by HFIM's testbench, which injects one fault into a state element of the
 # design (a flip-flop or a register-file word) at a clock cycle.
 #
-# Two designs, one per arch: a campaign's `arch` picks the archs entry
-# (riscv32: PicoRV32, riscv64: openC906; no arch: riscv32), and its board
-# must be that entry's machine.
+# Three designs. A campaign whose board is a key of `machines` (0.9.0:
+# hfim-rtl-rocket4) runs that design; any other campaign's `arch` picks the
+# archs entry (riscv32: PicoRV32, riscv64: openC906; no arch: riscv32), and
+# its board must be that entry's machine (PROTOCOL.md, Design selection by
+# machine).
 name: hfim-sim-rtl
-version: 0.8.0
+version: 0.9.0
 description: >-
-  HFIM's RTL testbenches: PicoRV32 (YosysHQ ef203c2, RV32I) and openC906 (T-Head b0c06eb,
-  RV64GC, its D-cache write-back when the program turns it on) verilated with Verilator
-  5.030; bit flips and stuck-at faults on the cores' state elements, the caches and the
-  testbench's RAM at a clock cycle.
+  HFIM's RTL testbenches: PicoRV32 (YosysHQ ef203c2, RV32I), openC906 (T-Head b0c06eb,
+  RV64GC, its D-cache write-back when the program turns it on) and rocket4 (four Rocket
+  cores, RV64GC, coherent D-caches, Rocket Chip 052ab7b) verilated with Verilator 5.030;
+  bit flips and stuck-at faults on the cores' state elements, the caches and the
+  testbench's RAM at a clock cycle (rocket4: bit flips in the integer registers).
 # A core before 1.21.0 always runs archs.riscv32 and accepts the boards
 # list as a whole, so it would run a riscv64 (openC906) campaign on PicoRV32:
 # the package names 1.21.0, the first core that picks the design by arch.
@@ -27,7 +30,13 @@ description: >-
 # campaign the D-cache is off and refuses cache_lines: valid there), and the
 # sysmap patch moves the cycles of every openC906 program (sum_riscv64.elf
 # 1702 -> 1699), so its references no longer hold; such cores keep 0.7.0.
-core: ">=1.25.0,<2"           # 1.25.0 reads the MHCR trace and the D-cache's layout
+# 0.9.0 adds rocket4, a second riscv64 design, chosen by the board through
+# `machines`, which no core before 1.26.0 reads: such a core would run a
+# rocket4 campaign (arch riscv64) on archs.riscv64, openC906. The pin keeps
+# every older core off the whole package (it refuses it at setup and keeps
+# 0.8.0, whose PicoRV32 and openC906 records are 0.9.0's); PROTOCOL.md,
+# Design selection by machine, lists the other two guards.
+core: ">=1.26.0,<2"           # 1.26.0 reads machines: (rocket4)
 backends: [rtl]
 protocol: 1                      # the testbench's JSON contract (PROTOCOL.md)
 # The testbench takes --batch: one process runs fault after fault, read from
@@ -48,8 +57,8 @@ checkpoints: true
 # fault in its RAM), and --sp-min and --ram-trace on the golden (PROTOCOL.md,
 # Memory faults). A core that does not read this key sends none.
 memory_faults: true
-designs: [picorv32, c906]        # the CPU designs this package verilates
-boards: [hfim-rtl-picorv32, hfim-rtl-c906]   # board.yaml board.name this package simulates
+designs: [picorv32, c906, rocket4]   # the CPU designs this package verilates
+boards: [hfim-rtl-picorv32, hfim-rtl-c906, hfim-rtl-rocket4]   # board.yaml board.name this package simulates
 # No sdk: section: the image carries no compiler. A benchmark builds with the
 # host's riscv64-unknown-elf-gcc (hfim-sdk 1.6, --arch riscv32 or riscv64).
 archs:
@@ -87,20 +96,45 @@ archs:
     # 0.8.0: the golden takes --mhcr-trace, MHCR at fim_init, at the end and
     # at every change, and whether DE was on over the window (de_window).
     mhcr_trace: true
+# 0.9.0: designs chosen by the campaign's board (board.yaml board.name),
+# before `archs`; the campaign's arch, when stated, must be the entry's.
+# The keys are those of an archs entry, plus what the design takes.
+machines:
+  hfim-rtl-rocket4:
+    arch: riscv64
+    machine: hfim-rtl-rocket4
+    cpu: rocket
+    cpus: [rocket]
+    design: rocket4
+    binary: rocket4               # the key of runtime.<form>.binary
+    cores: 4                      # hart ids 0-3, one clock
+    ram_base: "0x80000000"
+    ram_size: "0x10000000"        # 256 MiB, rocket-chip's default (zephyr_pi's heap runs to its end)
+    exit_device: "0x60000800"     # sifive_test; Zephyr's fim_exit writes none: --exit-addr
+    uart: "0x60000000"            # 16550 subset, reg-shift 2
+    targets: share/rocket4/targets.json    # 4 x 31 integer registers, each with "core" and "arch_reg"
+    families: [register]          # the fault families it takes
+    models: [bitflip]             # no stuck-at
+    exit_addr: true               # --exit-addr: the end at a retirement
+    crash_addr: true              # --crash-addr: the program's fatal handler
+    arrivals: true                # --arrival-addr: the golden's arrivals (breakpoint mode)
+    dcache_check: true            # --dcache-check: the proof of `observed`
+    mtime_cycles: 100             # one mtime tick every 100 cycles
 runtime:
   docker:
-    image: hfim-sim-rtl:0.8.0
+    image: hfim-sim-rtl:0.9.0
     root: /opt/hfim-rtl
     binary:
       riscv32: /opt/hfim-rtl/bin/hfim-rtl-picorv32
       riscv64: /opt/hfim-rtl/bin/hfim-rtl-c906
-    prebuilt:
-      ref: ghcr.io/hi-rest/hfim-sim-rtl@sha256:3b1a6883c99de18577074e121d26e6188debb37cfd58e039cee83cc059f2823e
-      platforms: [linux/amd64, linux/arm64]   # amd64 on every host, as hfim-sim-gem5
+      rocket4: /opt/hfim-rtl/bin/hfim-rtl-rocket4
+    # No prebuilt: until 0.9.0's image is published, `hfim sim install`
+    # builds it (build.sh); 0.8.0's digest would be another testbench.
   native:
     install: install.sh      # Verilator 5.030 from source, then the testbench
     root: ${HFIM_SIM_RTL}
     binary:
       riscv32: ${HFIM_SIM_RTL}/bin/hfim-rtl-picorv32
       riscv64: ${HFIM_SIM_RTL}/bin/hfim-rtl-c906
+      rocket4: ${HFIM_SIM_RTL}/bin/hfim-rtl-rocket4
 firmware: []
