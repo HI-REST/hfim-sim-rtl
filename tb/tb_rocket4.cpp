@@ -82,6 +82,7 @@ static const uint64_t LINE = 64;
 static const int SETS = 64, WAYS = 8;
 static const int FULL_CHECKS = 3;          // whole-state comparisons a run (G0)
 static const size_t MAX_ARRIVALS = 65536;
+static const uint64_t FIRST_EVERY = 65536;  // the checkpoints' first interval
 static const char* TILE_NAME[CORES] = {"ldut.tile_prci_domain", "ldut.tile_prci_domain_1", "ldut.tile_prci_domain_2",
                                        "ldut.tile_prci_domain_3"};
 
@@ -862,6 +863,9 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
     const bool recording = !run.checkpoints_out.empty();
     hfim_ckpt::Recorder rec;
     rec.most = run.checkpoint_count;
+    // The interval starts at FIRST_EVERY cycles, not 1: a save copies the
+    // whole model (the 256 MiB DRAM array among it, about 0.6 s).
+    rec.file.every = FIRST_EVERY;
     std::vector<uint8_t> base;  // a golden's checkpoint 0 (or, without --checkpoints, the run's own model at cycle 0)
     hfim_ckpt::MemSave saver;
     std::vector<uint8_t> raw, enc, bench;

@@ -1049,8 +1049,11 @@ against the last store to it, pending stores counted.
 
 ### Checkpoints and early stop
 
-The options and the file are those of [Checkpoints](#checkpoints). What
-rocket4 encodes:
+The options and the file are those of [Checkpoints](#checkpoints), but
+the interval starts at 65536 cycles instead of 1 (and doubles as there):
+a save copies the whole model, the 256 MiB DRAM array among it (zephyr_pi:
+131072 cycles, 47 checkpoints, a file of about 15 MB). What rocket4
+encodes:
 
 - the model: Verilator's `--savable` stream, the DRAM array among its
   variables. Checkpoint 0 holds its 8-byte words that are not zero, every
