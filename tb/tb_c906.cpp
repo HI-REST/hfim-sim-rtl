@@ -832,14 +832,21 @@ static std::vector<uint8_t> view(Cache* dc, const std::vector<uint8_t>& ram, uin
         int set = (int)((a / dc->line_bytes) % (uint64_t)dc->sets);
         auto it = ways.find(la);
         if (it == ways.end()) {
-            int found = -1;
-            for (int w = 0; w < dc->ways && found < 0; w++) {
+            int hit = 0;
+            for (int w = 0; w < dc->ways; w++) {
                 uint64_t t;
-                if (dc->read(set, w, t, true) && t == (a >> dc->tag_low)) found = w;
+                if (dc->read(set, w, t, true) && t == (a >> dc->tag_low)) hit |= 1 << w;
             }
-            it = ways.emplace(la, found).first;
+            int own = (int)((a >> 12) & 1);
+            int mine = hit & (0xf << (4 * own)), alias = hit & (0xf << (4 * (1 - own)));
+            it = ways.emplace(la, mine ? mine : alias).first;
         }
-        if (it->second >= 0) o[k] = dc->line_byte(set, it->second, (int)(a - la));
+        if (it->second) {
+            uint8_t v = 0;
+            for (int w = 0; w < dc->ways; w++)
+                if (it->second & (1 << w)) v |= dc->line_byte(set, w, (int)(a - la));
+            o[k] = v;
+        }
     }
     return o;
 }
@@ -1421,6 +1428,138 @@ static void diag_diff(Vc906_top* top, const std::vector<uint8_t>& cur, const hfi
     fprintf(stderr, "diff %lld model_bytes %zu elements %d%s | bench%s\n", cycle, bytes, n, names.c_str(), bf.c_str());
 }
 
+// What the slave drives until the next edge, from its queues.
+static void drive(Vc906_top* top, Bench& b) {
+    top->arready = b.rq.size() < AXI_DEPTH;
+    top->awready = b.wq.size() < AXI_DEPTH;
+    top->wready = !b.wq.empty();
+    top->rvalid = !b.rq.empty();
+    if (!b.rq.empty()) {
+        const Burst& cur = b.rq.front();
+        uint32_t line[4];
+        bool ok = read_line(b, beat_addr(cur), line);
+        if (!ok && cur.beat == 0) bus_error(b, beat_addr(cur));
+        for (int i = 0; i < 4; i++) top->rdata[i] = line[i];
+        top->rid = cur.id;
+        top->rlast = cur.beat == cur.len;
+        top->rresp = ok ? 0 : 3;
+    } else {
+        for (int i = 0; i < 4; i++) top->rdata[i] = 0;
+        top->rid = 0;
+        top->rlast = 0;
+        top->rresp = 0;
+    }
+    top->bvalid = !b.bq.empty();
+    top->bid = b.bq.empty() ? 0 : b.bq.front().id;
+    top->bresp = (!b.bq.empty() && b.bq.front().err) ? 3 : 0;
+}
+
+// 0.8.0, the end of a run as the RAM and the D-cache will hold it: a store
+// the core retired may still be in its store buffer (a miss waiting for
+// its line's fill, the fill waiting for a dirty victim's write-back) when
+// the strongly ordered exit store reaches the bus and ends the run. The
+// testbench clocks the model on (the slave answering, a stuck-at still
+// forced, no fault written) until the four store buffer entries and the
+// victim buffer are idle and the slave holds no write (an entry that waits
+// on the bus for the response to a store outside the RAM, such as the exit
+// store itself, counts as idle: it writes nothing a load reads), at most DRAIN_MAX
+// cycles; the caller reads `observed` and the line checks then and puts the
+// model back. Returns the cycles clocked (-1: not idle within the bound).
+// With `stb`, the entries it pops join `stores` (the golden's check).
+static const long long DRAIN_MAX = 10000;
+static const uint32_t VB_STATE_IDLE = 0;
+static const char* VB_STATE = "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_lsu_top.x_aq_lsu_vb.vb_cur_state";
+
+static const uint32_t STB_WBUS = 4;  // aq_lsu_stb_entry.v:329
+
+struct Drain {
+    // The four store buffer entries' state and address, then the victim
+    // buffer's state.
+    std::vector<Element> state, pa;
+    void resolve_all() {
+        for (int e = 0; e < STB_DEPTH; e++) {
+            state.push_back(Element{std::string(STB) + std::to_string(e) + ".stb_cur_state"});
+            pa.push_back(Element{std::string(STB) + std::to_string(e) + ".stb_entry_pa"});
+        }
+        state.push_back(Element{VB_STATE});
+        for (std::vector<Element>* v : {&state, &pa})
+            for (Element& x : *v)
+                if (!resolve(x)) usage_error("no state element " + x.name);
+    }
+    bool idle(const Bench& b) {
+        if (!b.wq.empty()) return false;
+        for (size_t i = 0; i < state.size(); i++) {
+            uint32_t st = read_words(state[i])[0];
+            if (st == VB_STATE_IDLE) continue;
+            if (i < pa.size() && st == STB_WBUS) {
+                std::vector<uint32_t> a = read_words(pa[i]);
+                uint64_t x = ((uint64_t)a[1] << 32) | a[0];
+                if (x < RAM_BASE || x >= RAM_BASE + RAM_BYTES) continue;
+            }
+            return false;
+        }
+        return true;
+    }
+    void release() {
+        for (std::vector<Element>* v : {&state, &pa})
+            for (Element& x : *v)
+                if (x.h) vpi_release_handle(x.h), x.h = nullptr;
+    }
+};
+
+static long long drain(Vc906_top* top, Bench& b, Drain& d, Fault fault, std::vector<std::vector<Element>>& stb,
+                       std::map<uint64_t, uint8_t>& stores) {
+    End ignored;
+    for (long long n = 0;; n++) {
+        drive(top, b);
+        top->clk = 0;
+        top->eval();
+        if (d.idle(b)) return n;
+        if (n == DRAIN_MAX) return -1;
+        std::vector<std::pair<uint64_t, std::pair<uint64_t, uint32_t>>> pops;
+        for (std::vector<Element>& el : stb) {
+            if (!(read_words(el[0])[0] & 1) || read_words(el[1])[0] == STB_WRDL) continue;
+            std::vector<uint32_t> pa = read_words(el[2]), dt = read_words(el[3]);
+            pops.push_back({((uint64_t)pa[1] << 32) | pa[0], {((uint64_t)dt[1] << 32) | dt[0], read_words(el[4])[0]}});
+        }
+        bool ar = top->arvalid && top->arready, aw = top->awvalid && top->awready;
+        bool w = top->wvalid && top->wready, r = top->rvalid && top->rready, bh = top->bvalid && top->bready;
+        Burst nar, naw;
+        if (ar) nar.addr = top->araddr, nar.id = top->arid, nar.len = top->arlen, nar.size = top->arsize, nar.burst = top->arburst;
+        if (aw) naw.addr = top->awaddr, naw.id = top->awid, naw.len = top->awlen, naw.size = top->awsize, naw.burst = top->awburst;
+        uint32_t wdata[4];
+        for (int i = 0; i < 4; i++) wdata[i] = top->wdata[i];
+        uint32_t wstrb = top->wstrb;
+        bool wlast = top->wlast;
+        top->clk = 1;
+        top->eval();
+        if (fault.on && !fault.mem && fault.model != BITFLIP && fault.applied) apply(fault, top, 0);
+        for (const auto& p : pops) {
+            uint64_t a = p.first & ~7ull;
+            if (a < RAM_BASE || a + 8 > RAM_BASE + RAM_BYTES) continue;
+            for (int i = 0; i < 8; i++)
+                if (p.second.second & (1u << i)) stores[a - RAM_BASE + i] = (uint8_t)(p.second.first >> (8 * i));
+        }
+        if (r) {
+            Burst& cur = b.rq.front();
+            if (cur.beat++ == cur.len) b.rq.pop_front();
+        }
+        if (ar) b.rq.push_back(nar);
+        if (w) {
+            Burst& cur = b.wq.front();
+            write_line(b, cur, wdata, wstrb, ignored);
+            if (fault.mem && fault.applied && fault.model != BITFLIP)
+                apply_memory(fault, b.ram.data() + (fault.addr - RAM_BASE), false);
+            if (cur.beat++ == cur.len || wlast) {
+                b.bq.push_back(cur);
+                b.wq.pop_front();
+            }
+        }
+        if (aw) b.wq.push_back(naw);
+        if (bh) b.bq.pop_front();
+    }
+}
+
 // One run on `m`, with the fault resolved on it; its JSON record. From
 // reset, or with --checkpoints from the golden's last checkpoint at or
 // before the fault's cycle (until then the run is the golden). With `out`
@@ -1555,7 +1694,6 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
     }
     if (fdata && !fcache.line_of(fault.el.name, fset, fway, fcell)) fset = -1;
 
-    uint32_t zero[4] = {0, 0, 0, 0};
     while (cycle < max_cycles) {
         if (recording && rec.due(cycle)) {
             hfim_ckpt::Checkpoint c;
@@ -1834,28 +1972,7 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         if (done) break;
 
         // What the slave drives until the next edge.
-        top->arready = b.rq.size() < AXI_DEPTH;
-        top->awready = b.wq.size() < AXI_DEPTH;
-        top->wready = !b.wq.empty();
-        top->rvalid = !b.rq.empty();
-        if (!b.rq.empty()) {
-            const Burst& cur = b.rq.front();
-            uint32_t line[4];
-            bool ok = read_line(b, beat_addr(cur), line);
-            if (!ok && cur.beat == 0) bus_error(b, beat_addr(cur));
-            for (int i = 0; i < 4; i++) top->rdata[i] = line[i];
-            top->rid = cur.id;
-            top->rlast = cur.beat == cur.len;
-            top->rresp = ok ? 0 : 3;
-        } else {
-            for (int i = 0; i < 4; i++) top->rdata[i] = zero[i];
-            top->rid = 0;
-            top->rlast = 0;
-            top->rresp = 0;
-        }
-        top->bvalid = !b.bq.empty();
-        top->bid = b.bq.empty() ? 0 : b.bq.front().id;
-        top->bresp = (!b.bq.empty() && b.bq.front().err) ? 3 : 0;
+        drive(top, b);
         // No eval here: the next falling edge's eval settles these inputs.
         cycle++;
     }
@@ -1942,7 +2059,25 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
                 }
         golden += "]}";
     }
-    std::string observed = observed_json(run.observe, b.ram);
+    // `observed` and the golden's line checks: once the core's pending
+    // writes are done, on the model clocked on past the end (`drain`), which
+    // is then put back; the record's other fields are the end's.
+    Bench drained_bench;
+    const Bench* vb = &b;
+    std::vector<uint8_t> at_end;
+    long long drained = 0;
+    {
+        Drain d;
+        d.resolve_all();
+        if (!d.idle(b)) {
+            saver.save(*top, at_end);
+            drained_bench = b;
+            drained = drain(top, drained_bench, d, fault, stb, stores);
+            vb = &drained_bench;
+        }
+        d.release();
+    }
+    std::string observed = observed_json(run.observe, vb->ram);
     if (run.cache_trace) {
         // Every byte the core stored, read as `observed` reads it, against
         // the last store to it.
@@ -1950,15 +2085,17 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         if (dcache_on()) dc = std::make_unique<Cache>(dcache());
         std::map<uint64_t, int> ways;
         size_t same = 0;
-        for (const auto& st : stores) same += view(dc.get(), b.ram, RAM_BASE + st.first, 1, ways)[0] == st.second;
+        for (const auto& st : stores) same += view(dc.get(), vb->ram, RAM_BASE + st.first, 1, ways)[0] == st.second;
         if (dc) dc->release();
-        std::string stored = "{\"bytes\": " + std::to_string(stores.size()) + ", \"equal\": " + std::to_string(same) + "}";
+        std::string stored = "{\"bytes\": " + std::to_string(stores.size()) + ", \"equal\": " + std::to_string(same) +
+                             "}, \"drain\": " + (drained < 0 ? std::string("null") : std::to_string(drained));
         golden += ", \"cache_trace\": {";
         for (size_t i = 0; i < caches.size(); i++)
             golden += (i ? ", " : "") + json_str(caches[i].key) + ": " +
-                      caches[i].json(b.ram, run.ram, stores, caches[i].key == "l1d" ? stored : "");
+                      caches[i].json(vb->ram, run.ram, stores, caches[i].key == "l1d" ? stored : "");
         golden += "}";
     }
+    if (!at_end.empty()) hfim_ckpt::restore_model(*top, at_end);
     if (run.mhcr_trace) {
         auto val = [](uint64_t v) { return json_str(hex64(v)); };
         bool init_ok = init_addr < 0 || b.fim_init_cycle >= 0;
