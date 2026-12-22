@@ -23,7 +23,7 @@ hfim sim install rtl --path hfim-sim-rtl
 ```
 
 It runs `build.sh` (a `docker build`: 88.2 s for 0.8.0, one build, 8 jobs,
-the host at load 2 to 4; most of it is openC906) and registers the manifest. To build the image alone, run
+the host at load 5 to 9 in the minutes after; most of it is openC906) and registers the manifest. To build the image alone, run
 `./build.sh` here.
 
 With `HFIM_RUNTIME=native` (a Server account sets it) the same command builds
@@ -308,7 +308,7 @@ on takes 79,987 cycles against 108,322 off (26% fewer, 98% fewer AXI read
 beats), native mean 4.80 s median 4.80 s (5 runs) against mean 6.05 s
 median 6.02 s; docker mean 5.61 s median 5.71 s (3 runs) against mean
 7.36 s median 7.27 s (alternated runs). Reading `observed` through the cache
-costs nothing measurable; `--cache-trace` adds about 0.3 s to the golden.
+costs nothing measurable; `--cache-trace` and `--mhcr-trace` added 0.3 s (one run).
 
 ## Layout
 
