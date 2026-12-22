@@ -1003,7 +1003,17 @@ The testbench checks, after every rising edge, in this order:
 Two at once on one edge: the first in this order; within one, the lowest
 core. A run that reaches `--max-cycles` is a `timeout` (`exit_core`
 `null`), whatever its cores are doing (one of them spinning in `wfi` is
-not an end: only the four ends above are).
+not an end: only the four ends above are). So with `--crash-addr` a trap
+taken inside the program's handler (Zephyr saving its context on a
+corrupted sp, trapping again and again without reaching `z_fatal_error`)
+is no crash: the run goes on to `--max-cycles`, a `timeout`, by this
+definition (a nested trap is not detected).
+
+A checkpoint file whose golden ended by `timeout` (it ran with a smaller
+`--max-cycles`) gives no golden end to a fault run: rocket4 does not early
+stop from it and runs the fault-free program itself for
+`state_equal_at_end`, as with no file (its checkpoints still serve as
+starting points).
 
 ### The observed value
 
@@ -1013,9 +1023,17 @@ can: Dirty is exclusive), else the DRAM. A line in Branch or Trunk is clean,
 equal to the DRAM (`dcache_check` proves it, below). Then the stores each
 core has committed but not yet written into its data array (Rocket's
 `pstore2`, then a held `pstore1`) are laid on, in that order. A line a core
-is releasing at the end (its release state machine busy: a write-back or a
-probe answer on its way to the DRAM) is not read from that core; when such
-a line holds an observed byte the record says so after `observed`:
+is releasing (a write-back of a Dirty victim, or a probe's answer with data)
+stays Dirty in its tags, and its data array holds it, until the meta write
+that ends the release (the core takes no grant meanwhile), so it is read
+from that core until then. After that meta write the data is on its way to
+the DRAM and no cache holds it Dirty: for a write-back until the core gets
+its ReleaseAck (`release_ack_wait`, the line `release_ack_addr`; the hub
+acknowledges once the DRAM has the put), for a probe's answer while a hub
+tracker is busy with the line. Then the DRAM may be stale, and when such a
+line holds an observed byte the record says so after `observed` (0.9.0,
+corrected after review: the first commit of this section missed the
+write-back after its meta write and skipped the releasing core's line):
 
 ```json
 "observed_pending": {"stores": 1, "releases": 0}
@@ -1061,8 +1079,8 @@ encodes:
   `[u32 index, u64 word]` in index order: equal states encode to equal bytes.
 - the testbench: the cycle counters of every core (`cores`), `fim_init`,
   the UART and LCR, the last core that put to the exit device, the
-  incremental DRAM hash (below) and the arrivals and stores the golden
-  records.
+  incremental DRAM hash (below). Not the arrivals nor the stores that
+  `--dcache-check` follows: both are refused with `--checkpoints`.
 
 **Early stop** compares in two levels. At each golden checkpoint after a
 bit flip (at most `--early-stop M` of them) the cheap state is compared

@@ -1,4 +1,4 @@
-/* Zephyr mpfs_discovery/polarfire/u54 (template board) -> 4-hart Rocket (HfimQuadU54FastConfig + harness/tb.cpp).
+/* Zephyr mpfs_discovery/polarfire/u54 (template board) -> rocket4 (designs/rocket4, HfimRocket4Config; tb/tb_rocket4.cpp).
  * Rocket harts are 0..3 (PolarFire: E51 = 0, U54 = 1..4). Zephyr's CPUs become harts 0,1,2,3; boot hart stays 1. */
 / {
     cpus {
@@ -9,7 +9,7 @@
         zephyr,console = &uart4;
     };
 };
-/* Rocket has no MMUART/GPIO/I2C: only uart4 (the U54 console) stays, moved to the Rocket MMIO port (tb.cpp models it). */
+/* Rocket has no MMUART/GPIO/I2C: only uart4 (the U54 console) stays, moved to the Rocket MMIO port (tb/tb_rocket4.cpp models it). */
 &uart0 { status = "disabled"; };
 &uart1 { status = "disabled"; };
 &uart2 { status = "disabled"; };
