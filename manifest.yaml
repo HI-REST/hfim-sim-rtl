@@ -68,6 +68,9 @@ runtime:
     binary:
       riscv32: /opt/hfim-rtl/bin/hfim-rtl-picorv32
       riscv64: /opt/hfim-rtl/bin/hfim-rtl-c906
+    prebuilt:
+      ref: ghcr.io/hi-rest/hfim-sim-rtl@sha256:28d8ca15ec4a22872689ef34c9ab233d7f3f1480dab55eb31378e82f6436d178
+      platforms: [linux/amd64, linux/arm64]   # amd64 on every host, as hfim-sim-gem5
   native:
     install: install.sh      # Verilator 5.030 from source, then the testbench
     root: ${HFIM_SIM_RTL}
