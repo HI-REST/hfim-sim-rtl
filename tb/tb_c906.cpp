@@ -814,10 +814,15 @@ static bool dcache_on() {
 }
 
 // The bytes [addr, addr + size) of the RAM as a load of the core reads
-// them now: with the D-cache on (`dc` not null) a byte whose line is valid
-// (its valid bit and its tag, the lowest such way) comes from the line,
-// dirty or clean, any other from the RAM. `ways` keeps each line's lookup
-// (line address -> way, -1: not cached) across calls.
+// them now. With the D-cache on (`dc` not null) the load looks up the four
+// ways of the group its address bit 12 picks (aq_lsu_dc.v:1213, M-mode: the
+// virtual index is the physical address) and ORs the data of every way
+// that hits there (:1936-1939); with no hit there but one in the other
+// group (an alias, :1220-1224, which only a fault in a tag makes in M-mode)
+// the line is moved: the refill takes the alias line's data from the
+// victim buffer (aq_lsu_vb.v, VB_ALIAS_REQ/WFC), the OR of the other
+// group's hits. Otherwise the byte comes from the RAM. `ways` keeps each
+// line's lookup (line address -> bit mask of the ways read) across calls.
 static std::vector<uint8_t> view(Cache* dc, const std::vector<uint8_t>& ram, uint64_t addr, uint64_t size,
                                  std::map<uint64_t, int>& ways) {
     std::vector<uint8_t> o(ram.begin() + (addr - RAM_BASE), ram.begin() + (addr - RAM_BASE + size));
