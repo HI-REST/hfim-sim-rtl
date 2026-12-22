@@ -8,11 +8,12 @@
 # (riscv32: PicoRV32, riscv64: openC906; no arch: riscv32), and its board
 # must be that entry's machine.
 name: hfim-sim-rtl
-version: 0.7.0
+version: 0.8.0
 description: >-
   HFIM's RTL testbenches: PicoRV32 (YosysHQ ef203c2, RV32I) and openC906 (T-Head b0c06eb,
-  RV64GC) verilated with Verilator 5.030; bit flips and stuck-at faults on the cores'
-  state elements and in the testbench's RAM at a clock cycle.
+  RV64GC, its D-cache write-back when the program turns it on) verilated with Verilator
+  5.030; bit flips and stuck-at faults on the cores' state elements, the caches and the
+  testbench's RAM at a clock cycle.
 # A core before 1.21.0 always runs archs.riscv32 and accepts the boards
 # list as a whole, so it would run a riscv64 (openC906) campaign on PicoRV32:
 # the package names 1.21.0, the first core that picks the design by arch.
@@ -20,7 +21,13 @@ description: >-
 # 0.7.0 lists openC906's memories in targets.json (kind memory): a core
 # before 1.24.0 reads them as flip-flops and draws them in target_elements:
 # [all], so 0.7.0 names 1.24.0; older cores keep 0.6.0.
-core: ">=1.24.0,<2"           # 1.24.0 leaves kind memory out of the flop draw and reads cache_trace
+# 0.8.0 lets an openC906 program run with its D-cache on (archs.riscv64:
+# dcache, mhcr_trace). A core before 1.25.0 reads no MHCR: it would take a
+# golden with the D-cache on for one with it off (it tells every cache_l1d
+# campaign the D-cache is off and refuses cache_lines: valid there), and the
+# sysmap patch moves the cycles of every openC906 program (sum_riscv64.elf
+# 1702 -> 1699), so its references no longer hold; such cores keep 0.7.0.
+core: ">=1.25.0,<2"           # 1.25.0 reads the MHCR trace and the D-cache's layout
 backends: [rtl]
 protocol: 1                      # the testbench's JSON contract (PROTOCOL.md)
 # The testbench takes --batch: one process runs fault after fault, read from
@@ -70,16 +77,25 @@ archs:
     # over the run (PROTOCOL.md, Caches). A core that does not read this key
     # never asks for it. PicoRV32 has no cache.
     cache_trace: true
+    # 0.8.0 (PROTOCOL.md, D-cache and MHCR): the devices strong order and not
+    # cacheable (designs/c906/patches/0002), `observed` read through the
+    # D-cache when MHCR.DE is set (no cache clean in the program), the
+    # D-cache's line layout, dirty bits and check in cache_trace, and a
+    # D-cache data word's cache_line. The D-cache is write-back (MHCR.WB is
+    # the constant 1 in this RTL); the program's MHCR decides whether it is on.
+    dcache: true
+    # 0.8.0: the golden takes --mhcr-trace, MHCR at fim_init, at the end and
+    # at every change, and whether DE was on over the window (de_window).
+    mhcr_trace: true
 runtime:
   docker:
-    image: hfim-sim-rtl:0.7.0
+    image: hfim-sim-rtl:0.8.0
     root: /opt/hfim-rtl
     binary:
       riscv32: /opt/hfim-rtl/bin/hfim-rtl-picorv32
       riscv64: /opt/hfim-rtl/bin/hfim-rtl-c906
-    prebuilt:
-      ref: ghcr.io/hi-rest/hfim-sim-rtl@sha256:3225139c45cfff6024111e6397b3e64c5624dec8c9424c4a1c9653496dc5f43a
-      platforms: [linux/amd64, linux/arm64]   # amd64 on every host, as hfim-sim-gem5
+    # No prebuilt: until 0.8.0's image is published, `hfim sim install`
+    # builds it (build.sh); 0.7.0's digest would be the other testbench.
   native:
     install: install.sh      # Verilator 5.030 from source, then the testbench
     root: ${HFIM_SIM_RTL}

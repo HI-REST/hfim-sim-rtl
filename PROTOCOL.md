@@ -663,9 +663,13 @@ constant 1).
 after `cache_trace`:
 
 ```json
-"mhcr": {"reset": "0x108", "changes": [[1043, "0x17f"]], "fim_init": "0x17f",
+"mhcr": {"reset": "0x108", "changes": [[1084, "0x17f"]], "fim_init": "0x17f",
          "end": "0x17f", "de_window": "on"}
 ```
+
+(`tests/c906/sum_mhcr7f.elf`: the startup's `csrs mhcr, 0x7f` takes effect
+at cycle 1084, fim_init is at 1150. The same program with `0x71` reads
+`0x179` and `"de_window": "off"`.)
 
 The value is MHCR as the core reads it (`mhcr_value`,
 `aq_cp0_ext_csr.v:724`), built from its flip-flops in `targets.json`,
@@ -703,14 +707,20 @@ fields the I-cache has, with the same meaning, and two more:
 
 ```json
 "l1d": {"sets": 64, "ways": 8, "line_bytes": 64, "tag_low_bit": 12, "initial": [],
-        "events": [[1043, 9, 1, "0x80000"], ..],
+        "events": [[1129, 72, 1, "0x80000"], [1160, 73, 1, "0x80004"], ..],
         "layout": {"set_shift": 3, "word_bits": 1, "memories": [..256 names..],
                    "ways": [[[0, 0], [1, 0], ..512 words..], ..8 ways..]},
         "dirty": {"set_shift": 0, "memories": [..4 names..], "ways": [[0, 0], .., [3, 64], ..]},
-        "dirty_events": [[1200, 9, 1], ..],
-        "check": {"valid": 49, "clean": 30, "dirty": 19, "equal": 49,
-                  "stored": {"bytes": 1032, "equal": 1032}}}
+        "dirty_events": [[1130, 72, 1], [1163, 73, 1]],
+        "check": {"valid": 4, "clean": 2, "dirty": 2, "equal": 4,
+                  "stored": {"bytes": 20, "equal": 20}}}
 ```
+
+(`tests/c906/sum_mhcr7f.elf`. Measured on the package's test programs with
+MHCR `0x7f`: every check all equal, `mmult` 49 lines, all dirty, 3,084 stored
+bytes; `ways`, ten lines 4 KiB apart written with 8-, 4-, 2- and 1-byte
+stores, 512 lines in all 8 ways, 505 dirty, two evictions, 41,004 stored
+bytes; with `0x71` no line and every stored byte equal in the RAM.)
 
 - `layout.ways[w]` lists the words that hold line (set, w), in the order
   of the line's bits: bit 0 of byte 0 first, `8 * line_bytes / word_bits`
@@ -752,9 +762,17 @@ I-cache word's, after `instret`, with the bit of the byte the word holds and
 the line's dirty bit when the fault is first written:
 
 ```json
-"cache_line": {"cache": "l1d", "set": 4, "way": 1, "line": 33, "byte": 8, "bit": 3,
-               "valid": true, "tag": "0x80000", "dirty": false}
+"cache_line": {"cache": "l1d", "set": 9, "way": 0, "line": 72, "byte": 16, "bit": 4,
+               "valid": true, "tag": "0x80000", "dirty": true}
 ```
+
+Measured on `tests/c906/sum_mhcr7f.elf`: `result` (`0x80000250`) is byte 16 of
+line 72, so bit 4 of its low byte is
+`x_aq_dcache_data_array_bank0...RAM_DIN_VEC[4].ram_instance.mem[74]`. Flipped
+at 1485, after the store of `result` (the line dirty since the startup's
+zeroing of .bss, 1130), `observed` is `0x8b` (sdc) though the RAM never
+held 155; at 1300 the store overwrites it, at 1100 (the line not yet valid)
+the fill does; the same flip in the RAM word at 1485 is never read.
 
 An I-cache word's `cache_line` is 0.7.0's (no `bit`, no `dirty`). A fault in
 a tag or dirty word has none.
