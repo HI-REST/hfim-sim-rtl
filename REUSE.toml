@@ -23,3 +23,9 @@ path = "designs/c906/patches/**"
 precedence = "override"
 SPDX-FileCopyrightText = ["2020-2021 T-Head Semiconductor Co., Ltd.", "2026 HI-REST and the HFIM contributors"]
 SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = ["designs/rocket4/verilog/**", "designs/rocket4/LICENSE.SiFive", "designs/rocket4/LICENSE.Berkeley", "designs/rocket4/LICENSE.hardfloat"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2016-2026 SiFive, Inc. and the Rocket Chip contributors", "2010-2015 The Regents (designs/rocket4/LICENSE.Berkeley, designs/rocket4/LICENSE.hardfloat)"]
+SPDX-License-Identifier = "Apache-2.0 AND BSD-3-Clause"

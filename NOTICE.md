@@ -42,5 +42,27 @@ copy, never here:
 The image and the native install carry the verilated, so modified, design and
 `share/c906/LICENSE.openc906`.
 
+`designs/rocket4/verilog/` (0.9.0) is SystemVerilog generated from
+[Rocket Chip](https://github.com/chipsalliance/rocket-chip) at commit
+052ab7b5bfc43d21022399bdb3561874286a3eaa with its submodules cde
+52768c97a27b254c0cc0ac9401feb55b29e18c28, diplomacy
+fe5e131d4fc8adec14a3ce4a4935bb5c0a269871 and hardfloat
+d93aa570806013dea479a92ba9bb33d1f2d4f69f (chisel 6.7.0 from Maven Central;
+the chisel submodule, e3bcc90db37f1aec9f8048813f4f0666098d9bee, is only read
+by the build), lowered by CIRCT firtool 1.62.1, with the configuration in
+`designs/rocket4/HfimConfigs.scala` (HFIM's, MIT) and three of Rocket Chip's
+Verilog blackboxes (`EICG_wrapper.v`, `plusarg_reader.v`, `SimDTM.v`).
+`designs/rocket4/generate.sh` regenerates it, and gives the same files
+(`designs/rocket4/verilog.sha256`); nothing in it is edited. Rocket Chip is
+under the Apache License 2.0 (`designs/rocket4/LICENSE.SiFive`) and a BSD
+3-clause licence (`designs/rocket4/LICENSE.Berkeley`); the floating-point
+units come from hardfloat, under a BSD 3-clause licence
+(`designs/rocket4/LICENSE.hardfloat`). Chisel and CIRCT (Apache-2.0, with
+the LLVM exception for CIRCT) put no licence of their own on their output.
+Rocket Chip's `SimDTM.cc` (the debug transport's host side, which needs
+fesvr) is not shipped: the testbench answers its DPI call itself, idle. The
+image and the native install carry the verilated design and these three
+licence files in `share/rocket4/`.
+
 The image is built on `verilator/verilator` 5.030 (LGPL-3.0 or Artistic-2.0); the
 testbenches link Verilator's runtime library.
