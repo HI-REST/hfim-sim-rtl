@@ -107,8 +107,8 @@ struct CoreRef {
     TYPE_OF(TILE_V(core__DOT__csr__DOT__reg_mtvec)) mtvec;
     TYPE_OF(TILE_V(dcache__DOT__rockettile_dcache_tag_array_ext__DOT__Memory)) tag;
     TYPE_OF(TILE_V(dcache__DOT__data__DOT__rockettile_dcache_data_arrays_0_ext__DOT__Memory)) data;
-    TYPE_OF(TILE_V(dcache__DOT__release_state)) release_state;
-    TYPE_OF(TILE_V(dcache__DOT__probe_bits_address)) probe_addr;
+    TYPE_OF(TILE_V(dcache__DOT__release_ack_wait)) release_ack_wait;
+    TYPE_OF(TILE_V(dcache__DOT__release_ack_addr)) release_ack_addr;
     TYPE_OF(TILE_V(dcache__DOT__pstore1_held)) pstore1_held;
     TYPE_OF(TILE_V(dcache__DOT__pstore1_addr)) pstore1_addr;
     TYPE_OF(TILE_V(dcache__DOT__pstore1_data)) pstore1_data;
@@ -139,8 +139,8 @@ struct CoreRef {
         c.mtvec = &r->TILE_OF(t, core__DOT__csr__DOT__reg_mtvec);                                         \
         c.tag = &r->TILE_OF(t, dcache__DOT__rockettile_dcache_tag_array_ext__DOT__Memory);                \
         c.data = &r->TILE_OF(t, dcache__DOT__data__DOT__rockettile_dcache_data_arrays_0_ext__DOT__Memory); \
-        c.release_state = &r->TILE_OF(t, dcache__DOT__release_state);                                     \
-        c.probe_addr = &r->TILE_OF(t, dcache__DOT__probe_bits_address);                                   \
+        c.release_ack_wait = &r->TILE_OF(t, dcache__DOT__release_ack_wait);                               \
+        c.release_ack_addr = &r->TILE_OF(t, dcache__DOT__release_ack_addr);                               \
         c.pstore1_held = &r->TILE_OF(t, dcache__DOT__pstore1_held);                                       \
         c.pstore1_addr = &r->TILE_OF(t, dcache__DOT__pstore1_addr);                                       \
         c.pstore1_data = &r->TILE_OF(t, dcache__DOT__pstore1_data);                                       \
@@ -635,9 +635,10 @@ struct Lines {
                     tag_of(m.core[k], s, w, tag, st);
                     if (st != 3) continue;
                     uint64_t a = ((uint64_t)tag << 12) | ((uint64_t)s << 6);
-                    // A core releasing the line (its release state machine
-                    // busy on it) is not read: the line may be on its way.
-                    if (*m.core[k].release_state && ((uint64_t)*m.core[k].probe_addr & ~(LINE - 1)) == a) continue;
+                    // A line the core is writing back or answering a probe
+                    // with is still Dirty in its tags, and its data array
+                    // holds it, until the meta write that ends the release
+                    // (no grant is taken meanwhile): it is read from there.
                     dirty[a] = Holder{k, w};
                 }
     }
@@ -677,8 +678,12 @@ static Pending pending(Sim& m, const std::vector<Observe>& observe) {
             lay(*c.pstore2_addr, d, *c.pstore2_mask);
         }
         if (*c.pstore1_held) lay(*c.pstore1_addr, *c.pstore1_data, *c.pstore1_mask);
-        if (*c.release_state && observed((uint64_t)*c.probe_addr & ~(LINE - 1), LINE)) p.releases++;
+        // After that meta write the line is Nothing and its data is on its
+        // way to the DRAM (a voluntary release goes through the hub as a put)
+        // until the ReleaseAck: release_ack_wait, on release_ack_addr.
+        if (*c.release_ack_wait && observed((uint64_t)*c.release_ack_addr & ~(LINE - 1), LINE)) p.releases++;
     }
+    // A probe's answer goes through one of the hub's trackers, busy until done.
     for (const HubRef& h : m.hub)
         if (!(*h.got_e && *h.sent_d) && observed((uint64_t)*h.address & ~(LINE - 1), LINE)) p.releases++;
     return p;
@@ -852,6 +857,14 @@ static void force_lsr(Sim& m) {
     w = (w & ~(0xffull << 32)) | (0x60ull << 32);
 }
 
+// Whether the checkpoint file's golden end is this run's: the golden ended
+// before this run's --max-cycles, and not by its own --max-cycles (a golden
+// that timed out at a smaller limit says nothing of how the program ends:
+// unknown, so no early stop, and the fault-free end is run here instead).
+static bool golden_known(const Run& run) {
+    return run.checkpoints && run.ck_end.status != "timeout" && run.ck_end.cycle < run.max_cycles;
+}
+
 // One run on `m`; its JSON record. From reset, or with --checkpoints from the
 // golden's last checkpoint at or before the fault's cycle. With `out` (a run
 // without a fault) also its end, as a fault run compares it.
@@ -886,7 +899,7 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
             b = bench_from(c->bench);
             cycle = restored = c->cycle;
         }
-        if (run.ck_end.cycle < max_cycles) compare_left = run.early_stop;
+        if (golden_known(run)) compare_left = run.early_stop;
     }
 
     // --dcache-check: the DRAM with every store a core wrote into its data
@@ -1140,7 +1153,7 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
 // the golden it holds ended before this run's --max-cycles, else the
 // fault-free run with these options, run here once, on its own model.
 static void golden_end(Run& run) {
-    if (run.checkpoints && run.ck_end.cycle < run.max_cycles) {
+    if (golden_known(run)) {
         run.golden.have = true;
         run.golden.end = run.ck_end;
         run.golden.model = run.ck_end_model;
@@ -1178,12 +1191,27 @@ static int batch(const Run& run) {
         } catch (const BadFault& e) {
             o = "{\"protocol\": " + std::to_string(PROTOCOL) + ", \"error\": " + json_str(e.what()) +
                 ", \"line\": " + json_str(line) + "}";
+        } catch (const hfim_ckpt::BadCheckpoints& e) {
+            // A checkpoint this fault starts from is damaged (load_checkpoints
+            // reads every testbench state, not every model): this line's error,
+            // and the next line is read (another checkpoint may be sound).
+            o = "{\"protocol\": " + std::to_string(PROTOCOL) + ", \"error\": " +
+                json_str(std::string("damaged checkpoints: ") + e.what()) + ", \"line\": " + json_str(line) + "}";
         }
         printf("%s\n", o.c_str());
         fflush(stdout);
         if (c == EOF) break;
     }
     return 0;
+}
+
+// A whole field as an unsigned number (0x hex or decimal), or false.
+static bool parse_u64(const std::string& v, uint64_t& out) {
+    if (v.empty() || v[0] == '-' || v[0] == '+' || v[0] == ' ') return false;
+    char* end = nullptr;
+    errno = 0;
+    out = strtoull(v.c_str(), &end, 0);
+    return errno == 0 && end != v.c_str() && *end == '\0';
 }
 
 static long long parse_addr(const std::string& opt, const std::string& v) {
@@ -1216,8 +1244,10 @@ int main(int argc, char** argv) {
             std::string v = next();
             size_t c = v.find(':');
             if (c == std::string::npos) usage_error("--observe is ADDR:SIZE");
-            Observe o{strtoull(v.substr(0, c).c_str(), nullptr, 0), strtoull(v.substr(c + 1).c_str(), nullptr, 0)};
-            if (o.size == 0 || o.addr < DRAM_BASE || o.addr + o.size > DRAM_BASE + DRAM_BYTES)
+            Observe o{0, 0};
+            if (!parse_u64(v.substr(0, c), o.addr) || !parse_u64(v.substr(c + 1), o.size))
+                usage_error("--observe is ADDR:SIZE, two numbers, got " + v);
+            if (o.size == 0 || o.addr < DRAM_BASE || o.size > DRAM_BYTES || o.addr - DRAM_BASE > DRAM_BYTES - o.size)
                 usage_error("--observe " + v + " is not inside the DRAM");
             run.observe.push_back(o);
         } else if (a == "--fault") {

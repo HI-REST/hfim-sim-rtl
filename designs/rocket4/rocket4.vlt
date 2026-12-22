@@ -19,12 +19,12 @@ public_flat_rd -module "CSRFile" -var "reg_mtvec"
 // none in wb_reg_cause).
 public_flat_rd -module "CSRFile" -var "io_cause"
 // Each D-cache: its tag and data arrays, the stores not yet in the data
-// array (pstore1, pstore2), the store drain and the release state (the
+// array (pstore1, pstore2), the store drain and the release in flight (the
 // coherent `observed` and --dcache-check).
 public_flat_rd -module "rockettile_dcache_tag_array_64x176" -var "Memory"
 public_flat_rd -module "rockettile_dcache_data_arrays_0_512x512" -var "Memory"
-public_flat_rd -module "DCache" -var "release_state"
-public_flat_rd -module "DCache" -var "probe_bits_address"
+public_flat_rd -module "DCache" -var "release_ack_wait"
+public_flat_rd -module "DCache" -var "release_ack_addr"
 public_flat_rd -module "DCache" -var "pstore1_held"
 public_flat_rd -module "DCache" -var "pstore1_addr"
 public_flat_rd -module "DCache" -var "pstore1_data"
