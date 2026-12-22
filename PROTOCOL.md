@@ -533,7 +533,7 @@ Every option above means the same; what differs:
   targets, a 71 MB list, `"kind": "memory_word"`); 0.7.0 always lists them,
   one per memory (a list of 0.75 MB), and the option is gone. Measured on
   `mmult` against 0.6.0: the same build time (c906 alone, 8 jobs: 105.4 s
-  both), the same golden time (6.2 to 7.0 s each, five runs) and the same
+  both), the same golden time (6.4 to 7.0 s against 6.4 to 8.5 s, five runs each, alternated, at load 15) and the same
   rows of every campaign on the flip-flops, registers and RAM.
 
 ## Caches (openC906)
