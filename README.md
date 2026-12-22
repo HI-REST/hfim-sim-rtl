@@ -19,7 +19,7 @@ HFIM's [RTL backend](https://github.com/HI-REST/hfim/blob/main/docs/backends/rtl
 
 ```sh
 hfim sim install rtl            # the newest release
-hfim sim install rtl@0.7.0      # one version
+hfim sim install rtl@0.8.0      # one version
 ```
 
 In a campaign repository `hfim setup` installs the version its template
