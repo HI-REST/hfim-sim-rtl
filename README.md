@@ -1,9 +1,10 @@
 # hfim-sim-rtl
 
-HFIM's RTL simulator package: a CPU design verilated with Verilator and HFIM's
-testbench, which injects one fault into a state element of the design (a
-flip-flop or a register-file word) or into the testbench's RAM at a clock
-cycle. It is the package of
+HFIM's RTL simulator package: two CPU designs, PicoRV32 and openC906,
+verilated with Verilator, and HFIM's testbench for each, which injects one
+fault at a clock cycle into a state element of the design (a flip-flop or a
+register-file word), a word of one of openC906's memories (its L1 caches
+among them, 0.7.0) or the testbench's RAM. It is the package of
 HFIM's [RTL backend](https://github.com/HI-REST/hfim/blob/main/docs/backends/rtl.md).
 
 | | |
@@ -22,15 +23,15 @@ From the directory that holds this checkout:
 hfim sim install rtl --path hfim-sim-rtl
 ```
 
-It runs `build.sh` (a `docker build`, about two minutes on 8 cores: most of
-it is openC906) and registers the manifest. To build the image alone, run
+It runs `build.sh` (a `docker build`, about three minutes with 8 jobs and no
+Docker cache, 0.4.1, local: most of it is openC906) and registers the manifest. To build the image alone, run
 `./build.sh` here.
 
 With `HFIM_RUNTIME=native` (a Server account sets it) the same command builds
 the native form instead: `install.sh` clones Verilator 5.030 (the release in
-the image), builds it into `<prefix>/verilator` and the testbenches with it: 103 s
-with 8 jobs once Verilator is built (PicoRV32 16 s, openC906 85 s), plus
-Verilator itself. It needs no root, only git, g++, make, autoconf, flex,
+the image), builds it into `<prefix>/verilator` and the testbenches with it, with 8 jobs
+once Verilator is built: PicoRV32 16 s (0.4.0), openC906 105 s (0.6.0 and
+0.7.0); local, plus Verilator itself (about 70 s, local). It needs no root, only git, g++, make, autoconf, flex,
 bison, perl, patch and python3. `hfim` chooses the prefix
 (`$HFIM_HOME/sim/hfim-sim-rtl/<version>`, or the server's simulator root) and
 writes it into the registered manifest. By hand:
@@ -118,7 +119,7 @@ copy; `NOTICE.md` says what it changes.
 retire port and the exception strobe; the testbench is the AXI slave, with
 the QEMU virt map (PROTOCOL.md, openC906). Only the state elements are
 public (a generated `.vlt`, not `--public-flat-rw`), which is 4x faster
-(G0: 8 s instead of 34 s for the `mmult` golden). The targets are the
+(G0: 8 s instead of 34 s for the `mmult` golden, one run each, local). The targets are the
 flip-flops and, from 0.7.0, the memories: the cache, BHT and JTLB arrays
 and a few register arrays (585,566 of the core's 615,694 state bits), one
 target per memory (`"kind": "memory"`, its width, depth and family from
@@ -127,7 +128,7 @@ word was 71 MB. Making them public costs neither build time nor speed
 (measured against 0.6.0 below). A flop campaign's `all` stays the
 flip-flops; the caches are drawn by HFIM's `fault: cache_l1i` and
 `cache_l1d` (PROTOCOL.md, Caches). `scripts/dead_elements.sh c906`
-finds the dead targets with Yosys (about one minute), as for PicoRV32.
+finds the dead targets with Yosys, as for PicoRV32.
 
 ## Try the testbench
 
