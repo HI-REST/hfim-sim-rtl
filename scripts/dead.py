@@ -106,10 +106,11 @@ def tag(dead_txt):
     names = {t["name"] for t in targets}
     for name, (width, bits) in dead.items():
         if width == "memory":
-            words = [t for t in targets if t["name"].startswith(name + "[")]
+            # Its words (PicoRV32's cpuregs[N]), or the memory as one
+            # target ("kind": "memory", openC906's arrays from 0.7.0).
+            words = [t for t in targets if t["name"].startswith(name + "[")
+                     or (t["name"] == name and t.get("kind") == "memory")]
             if not words:
-                # A memory the list does not hold (openC906's arrays are
-                # targets only with HFIM_RTL_C906_MEMORIES=1).
                 skipped.append(name)
             for t in words:
                 t["dead"] = "param"

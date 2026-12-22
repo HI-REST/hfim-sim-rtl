@@ -8,7 +8,7 @@
 # (riscv32: PicoRV32, riscv64: openC906; no arch: riscv32), and its board
 # must be that entry's machine.
 name: hfim-sim-rtl
-version: 0.6.0
+version: 0.7.0
 description: >-
   HFIM's RTL testbenches: PicoRV32 (YosysHQ ef203c2, RV32I) and openC906 (T-Head b0c06eb,
   RV64GC) verilated with Verilator 5.030; bit flips and stuck-at faults on the cores'
@@ -60,10 +60,16 @@ archs:
     ram_base: "0x80000000"       # QEMU virt's RAM base: the C906 template's link.ld unchanged
     ram_size: "0x4000000"
     exit_device: "0x100000"
-    targets: share/c906/targets.json       # the flip-flops; x1..x31 tagged "arch_reg"
+    targets: share/c906/targets.json       # the flip-flops and the memories (family from memories.txt); x1..x31 tagged "arch_reg"
+    # 0.7.0: the design's memories are targets ("kind": "memory": the
+    # caches, BHT, JTLB), a fault names a word (mem[INDEX]:BIT:CYCLE:MODEL),
+    # and the golden takes --cache-trace, each L1 line's valid bit and tag
+    # over the run (PROTOCOL.md, Caches). A core that does not read this key
+    # never asks for it. PicoRV32 has no cache.
+    cache_trace: true
 runtime:
   docker:
-    image: hfim-sim-rtl:0.6.0
+    image: hfim-sim-rtl:0.7.0
     root: /opt/hfim-rtl
     binary:
       riscv32: /opt/hfim-rtl/bin/hfim-rtl-picorv32

@@ -15,10 +15,10 @@
 # Usage: scripts/build_design.sh <verilator> <prefix> <scratch dir> [design...]
 #        (designs: picorv32 c906; default both)
 #
-# HFIM_RTL_C906_MEMORIES=1 also makes the C906's memories (the cache data
-# and tag arrays, the branch history table, the JTLB) fault targets, one
-# target per word: a target list of 332,628 targets
-# (71 MB) instead of 4,317. Off by default.
+# The C906's memories (the cache data and tag arrays, the branch history
+# table, the JTLB, a few register arrays) are targets from 0.7.0, one entry
+# per memory ("kind": "memory", its width and depth) with its family from
+# designs/c906/memories.txt.
 set -euo pipefail
 VERILATOR=$1 PREFIX=$2 WORK=$3
 shift 3
@@ -59,8 +59,6 @@ rm -rf "$WORK/obj" "$WORK/ast.json" "$WORK/state_elements.txt"
 c906() {
 local W="$WORK/c906" S="$WORK/c906/src" share="$PREFIX/share/c906"
 local warn="-Wno-fatal -Wno-lint -Wno-style -Wno-UNOPTFLAT -Wno-MULTIDRIVEN"
-local mem=()
-[ "${HFIM_RTL_C906_MEMORIES:-0}" = 1 ] && mem=(--memories)
 rm -rf "$W" && mkdir -p "$W" "$PREFIX/bin" "$share"
 # The vendored sources are upstream's, file for file (scripts/openc906_check.sh
 # compares them with the pinned commit and this list).
@@ -77,14 +75,14 @@ cd "$S"
 local srcs
 srcs=$(grep -v '^//' c906.f)
 # The state elements: as PicoRV32's, over the instance tree (one name per
-# instance), the flip-flops only unless the memories are asked for; the
-# generated .vlt makes exactly those variables public, so the rest of the
-# design is optimised as if it had no VPI (G0: --public-flat-rw costs 4x).
+# instance), the flip-flops and the memories; the generated .vlt makes
+# exactly those variables public, so the rest of the design is optimised as
+# if it had no VPI (G0: --public-flat-rw costs 4x).
 # shellcheck disable=SC2086
 "$VERILATOR" --json-only --json-only-output "$W/ast.json" $warn --top-module c906_top $srcs
-python3 "$ROOT/scripts/state_elements_hier.py" "${mem[@]}" --exclude exclude.txt "$W/ast.json" c906_top \
+python3 "$ROOT/scripts/state_elements_hier.py" --memories --exclude exclude.txt "$W/ast.json" c906_top \
     > "$W/state_elements.txt"
-python3 "$ROOT/scripts/state_elements_hier.py" --vlt "${mem[@]}" --exclude exclude.txt "$W/ast.json" c906_top \
+python3 "$ROOT/scripts/state_elements_hier.py" --vlt --memories --exclude exclude.txt "$W/ast.json" c906_top \
     > "$W/targets.vlt"
 rm -f "$W/ast.json"
 # The register files' read indices and write strobes, read (not written) by
@@ -108,15 +106,17 @@ cd "$ROOT"
 # targets Yosys finds dead with this wrapper's ties (designs/c906/dead.txt,
 # scripts/dead_elements.sh c906) are tagged "dead": "param". The dead
 # flip-flops that are no target (port aliases, Yosys's own) are skipped.
+# Each memory gets its family (designs/c906/memories.txt).
 "$PREFIX/bin/hfim-rtl-c906" --list-targets "$W/state_elements.txt" \
     | python3 scripts/exclude.py --json designs/c906/exclude.txt \
     | python3 scripts/arch_regs.py designs/c906/arch_regs.txt \
     | python3 scripts/dead.py tag designs/c906/dead.txt 2> "$W/dead.err" \
+    | python3 scripts/memories.py designs/c906/memories.txt \
     > "$share/targets.json"
 cp designs/c906/openc906/LICENSE "$share/LICENSE.openc906"
-cp designs/c906/c906.f "$share/"
+cp designs/c906/c906.f designs/c906/memories.txt "$share/"
 cp designs/c906/patches/*.patch "$share/"
-(cd "$share" && sha256sum targets.json c906.f ./*.patch > SHA256SUMS)
+(cd "$share" && sha256sum targets.json c906.f memories.txt ./*.patch > SHA256SUMS)
 rm -rf "$W"
 }
 

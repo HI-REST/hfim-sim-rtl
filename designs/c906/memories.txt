@@ -1,0 +1,17 @@
+# The memories of c906_top (variables of an unpacked array type that an
+# always block writes with <=) and the family of each: <family> <regex>,
+# the first regular expression that matches the whole name wins
+# (scripts/memories.py tags targets.json "family"; a memory no line matches
+# is an error). The families a campaign draws are cache_l1i and cache_l1d,
+# the data arrays of the two L1 caches; the rest are reachable by name or
+# path glob (fault: flop). The line state (valid bits and tags) the
+# testbench reads for --cache-trace is in tb/tb_c906.cpp, Caches.
+cache_l1i   .*\.x_aq_ifu_icache_data_array\..*\.mem
+cache_l1d   .*\.x_aq_dcache_data_array_bank[0-3]\..*\.mem
+# valid bits, tags, the I-cache's replacement bit and the D-cache's dirty bits
+cache_tag   .*\.x_aq_(ifu_icache_tag_array|dcache_tag_array_bank[01]|dcache_dirty_array)\..*\.mem
+branch_pred .*\.x_aq_ifu_bht_array\..*\.mem
+tlb         .*\.x_aq_mmu_jtlb_(data|tag)_array\..*\.mem
+# register arrays: the PLIC's claim and sync flops, the LSU's FIFOs and
+# priorities, the debug PC FIFO and program buffer
+array       .*
