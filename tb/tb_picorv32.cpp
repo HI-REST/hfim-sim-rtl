@@ -460,15 +460,27 @@ static uint64_t state_hash(const std::vector<uint8_t>& model, const Bench& b) {
     return hash_bytes(b.ram.data(), b.ram.size() * 4, h);
 }
 
-static std::vector<uint8_t> end_bytes(const End& e, const Bench& b, const std::vector<uint32_t>& base) {
+// How a run ended, the testbench's state and (0.5.0) the model's then.
+static std::vector<uint8_t> end_bytes(const End& e, const Bench& b, const std::vector<uint32_t>& base,
+                                      const std::vector<uint8_t>& model) {
     hfim_ckpt::Writer w;
     w.str(e.status);
     w.str(e.crash_reason);
     w.put((int64_t)e.exit_code);
     w.put((int64_t)e.cycle);
     w.blob(bench_bytes(b, base));
+    w.blob(model);
     return w.b;
 }
+
+// The fault-free run's end, for a fault run's state_equal_at_end: how it
+// ended, the model's state and the testbench's then.
+struct GoldenEnd {
+    bool have = false;
+    End end;
+    std::vector<uint8_t> model;
+    Bench bench;
+};
 
 // What the run depends on besides the build: the RAM at reset (the program)
 // and the options that change a record. --max-cycles is not one: a
@@ -503,6 +515,9 @@ struct Run {
     long long early_stop = 0;
     End ck_end;  // how the golden ended, and its state then
     Bench ck_end_bench;
+    std::vector<uint8_t> ck_end_model;  // 0.5.0
+    // What a fault run's end is compared with (state_equal_at_end).
+    GoldenEnd golden;
 };
 
 // Read the checkpoint file and check it is this build's and this run's.
@@ -519,6 +534,8 @@ static void load_checkpoints(Run& run, const std::string& path) {
     run.ck_end.exit_code = r.get<int64_t>();
     run.ck_end.cycle = r.get<int64_t>();
     run.ck_end_bench = bench_from(r.blob(), run.ram);
+    run.ck_end_model = r.blob();
+    if (r.pos != run.ck.end.size()) throw hfim_ckpt::BadCheckpoints("bytes after the golden's end");
     for (const hfim_ckpt::Checkpoint& c : run.ck.cps) bench_from(c.bench, run.ram);  // every one readable
     run.checkpoints = true;
 }
@@ -585,7 +602,7 @@ static bool same_state(const hfim_ckpt::Checkpoint& g, Vpicorv32& top, const Ben
 
 // The JSON record of a run that ended as `end`, its RAM and fields `b`.
 static std::string record(const Run& run, const End& end, const Bench& b, const Fault& fault,
-                          const ReadTrace& trace, const std::string& checkpoint) {
+                          const ReadTrace& trace, const std::string& checkpoint, int equal) {
     std::string o = "{\"protocol\": " + std::to_string(PROTOCOL) + ", \"status\": " + json_str(end.status);
     o += ", \"crash_reason\": " + (end.crash_reason.empty() ? std::string("null") : json_str(end.crash_reason));
     o += ", \"exit_code\": " + (end.exit_code < 0 ? std::string("null") : std::to_string(end.exit_code));
@@ -615,7 +632,9 @@ static std::string record(const Run& run, const End& end, const Bench& b, const 
         if (fault.applied)
             o += ", \"before\": " + json_str(words_hex(fault.before)) + ", \"after\": " + json_str(words_hex(fault.after)) +
                  ", \"reapplied\": " + std::to_string(fault.reapplied);
-        o += "}";
+        // 0.5.0, last: whether the run's whole state at its end is the
+        // golden's at the golden's end (PROTOCOL.md, State at the end).
+        o += std::string(", \"state_equal_at_end\": ") + (equal ? "true" : "false") + "}";
     }
     if (trace.on) o += ", \"read_trace\": " + trace_json(trace);
     if (!checkpoint.empty()) o += ", \"checkpoint\": " + checkpoint;
@@ -625,8 +644,9 @@ static std::string record(const Run& run, const End& end, const Bench& b, const 
 
 // One run on `m`, with the fault resolved on it; its JSON record. From
 // reset, or with --checkpoints from the golden's last checkpoint at or
-// before the fault's cycle (until then the run is the golden).
-static std::string simulate(const Run& run, Fault& fault, Sim& m) {
+// before the fault's cycle (until then the run is the golden). With `out`
+// (a run without a fault) also its end, as a fault run compares it.
+static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out = nullptr) {
     Vpicorv32* top = m.top.get();
     const long long max_cycles = run.max_cycles, init_addr = run.init_addr;
     Bench b;
@@ -754,16 +774,37 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
         cycle++;
     }
     end.cycle = cycle;
+    // state_equal_at_end (a fault run): its state at its end is the
+    // golden's at the golden's end, model and testbench.
+    int equal = -1;
     if (cut >= 0) {
-        // From here on the run is the golden: it ends as the golden did.
+        // From here on the run is the golden: it ends as the golden did,
+        // in the golden's state.
         end = run.ck_end;
         b = run.ck_end_bench;
+        equal = 1;
+    } else if (fault.on || out || recording) {
+        saver.save(*top, model);
+        if (fault.on) {
+            const GoldenEnd& g = run.golden;
+            if (!g.have) throw std::logic_error("a fault run without the golden's end");
+            equal = end.status == g.end.status && end.crash_reason == g.end.crash_reason &&
+                    end.exit_code == g.end.exit_code && end.cycle == g.end.cycle && model == g.model &&
+                    b.fim_init_cycle == g.bench.fim_init_cycle && b.have_result == g.bench.have_result &&
+                    b.mmio_result == g.bench.mmio_result && b.ram == g.bench.ram;
+        }
+        if (out) {
+            out->have = true;
+            out->end = end;
+            out->model = model;
+            out->bench = b;
+        }
     }
 
     if (recording) {
         rec.file.build = hfim_ckpt::build_id();
         rec.file.key = run_key(run.ram, run.init_addr, run.observe);
-        rec.file.end = end_bytes(end, b, run.ram);
+        rec.file.end = end_bytes(end, b, run.ram, model);
         hfim_ckpt::write_output(run.checkpoints_out, rec.file.bytes());
     }
     std::string ck;
@@ -772,10 +813,29 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
         ck = "{\"restored\": " + num(restored) + ", \"compared\": " + std::to_string(compared) +
              ", \"cut\": " + num(cut) + "}";
     }
-    std::string o = record(run, end, b, fault, trace, ck);
+    std::string o = record(run, end, b, fault, trace, ck, equal);
     if (trace.on)
         for (Element& e : trace.el) vpi_release_handle(e.h);
     return o;
+}
+
+// The golden's end a fault run is compared with: the checkpoint file's
+// when the golden it holds ended before this run's --max-cycles, else (no
+// checkpoints, or a golden that ran past them) the fault-free run with
+// these options, run here once, on its own model, before any fault's.
+static void golden_end(Run& run) {
+    if (run.checkpoints && run.ck_end.cycle < run.max_cycles) {
+        run.golden.have = true;
+        run.golden.end = run.ck_end;
+        run.golden.model = run.ck_end_model;
+        run.golden.bench = run.ck_end_bench;
+        return;
+    }
+    Run g = run;
+    g.read_trace = false;
+    Fault none;
+    Sim m;
+    simulate(g, none, m, &run.golden);
 }
 
 // Batch mode: one fault per line of stdin, each run from reset on a new
@@ -870,21 +930,34 @@ int main(int argc, char** argv) {
         run.ram.assign(RAM_BYTES / 4, 0);
         load_program(read_program(program), run.ram);
         if (!checkpoints.empty()) checkpoints_from(run, checkpoints);
+        golden_end(run);
         return batch(run);
     }
 
-    Sim m;
-    if (list) return list_targets(names_file);
+    if (list) {
+        Sim m;
+        return list_targets(names_file);
+    }
     if (program.empty()) usage_error("--program is required");
-    try {
-        resolve_fault(fault);
-    } catch (const BadFault& e) {
-        usage_error(e.what());
+    {
+        // The fault is checked on a model of its own, before the program is
+        // read; the golden's end (a fault run) is run before the fault's model.
+        Sim v;
+        try {
+            resolve_fault(fault);
+        } catch (const BadFault& e) {
+            usage_error(e.what());
+        }
+        if (fault.el.h) vpi_release_handle(fault.el.h);
+        fault.el.h = nullptr;
     }
 
     run.ram.assign(RAM_BYTES / 4, 0);
     load_program(read_program(program), run.ram);
     if (!checkpoints.empty()) checkpoints_from(run, checkpoints);
+    if (fault.on) golden_end(run);
+    Sim m;
+    resolve_fault(fault);
     std::string o;
     try {
         o = simulate(run, fault, m);

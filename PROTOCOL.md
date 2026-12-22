@@ -12,7 +12,9 @@ With `--batch` (0.3.0, the manifest's `batch: true`) one process runs fault
 after fault and prints one such object per fault (see [Batch mode](#batch-mode)).
 With checkpoints (0.4.0, the manifest's `checkpoints: true`) a fault run
 starts from the golden's state at a cycle before the fault, and a bit flip
-can stop early (see [Checkpoints](#checkpoints)).
+can stop early (see [Checkpoints](#checkpoints)). 0.5.0 adds
+`fault.state_equal_at_end` to every fault run's record (see
+[State at the end](#state-at-the-end)) and the openC906 read trace.
 
 ## Command line
 
@@ -76,6 +78,7 @@ Any other access is a bus error: the run ends as `crash`.
 | `fault.applied` | false when the run ended before `CYCLE` |
 | `fault.before`, `fault.after` | the target read before the write and after it, at the first application |
 | `fault.reapplied` | stuck-at: the later edges where the bit had to be forced again |
+| `fault.state_equal_at_end` | 0.5.0, the fault's last key: whether the run's state at its end is the golden's at the golden's end ([State at the end](#state-at-the-end)); `fault` is null without a fault |
 
 `read_trace` (only with `--read-trace`; a core that does not ask never sees
 it, and one that reads protocol 1 ignores a field it does not know):
@@ -97,6 +100,53 @@ ports, read combinationally whatever the instruction); `count_cycle` and
 (`instr_rdinstr[h]`) set, the only place picorv32 reads them. Both are
 sampled at every cycle, reset included, so a read is never missed (some
 counted reads are not used).
+
+## State at the end
+
+0.5.0. In every record of a run with a fault (`--fault`, or a line in
+batch mode) the `fault` object ends with one more key; a run without a
+fault (the golden) has `"fault": null`, so it has none. A core that reads
+protocol 1 ignores it, and the record outside `fault` is unchanged (a
+fault-free comparison of the record with the golden's, `fault` set aside,
+still holds):
+
+```json
+"fault": {..., "reapplied": 0, "state_equal_at_end": false}
+```
+
+(openC906: after `fault.instret`; a fault that never landed:
+`{..., "applied": false, "state_equal_at_end": true}`.)
+
+It is `true` when the run ended as the golden did (the same `status`,
+`crash_reason`, `exit_code` and `cycles`) and its whole state then is the
+golden's then, byte for byte: the model's, as Verilator's `--savable`
+serializes it (every variable of the verilated design: flip-flops,
+register files, the inputs the testbench drives, Verilator's own internal
+state), and the testbench's, as a checkpoint encodes it (PicoRV32: the RAM,
+the first fetch of `--init-addr` and the MMIO result; openC906: the RAM,
+the AXI slave's queues, the counters and the UART). Otherwise it is
+`false`. A masked fault with `false` left a difference in the state (a
+latent fault: a register the program never reads again, a flag no later
+instruction looks at); with `true` nothing of it is left. It is a
+measurement on top of the record: every other field is the one 0.4.1
+prints, byte for byte (apart from openC906's `fault.instret`, below).
+
+The golden's end comes from the checkpoint file when the run has
+`--checkpoints` and that golden ended before this run's `--max-cycles`
+(the file holds the model's state at the end, 0.5.0). Otherwise (no
+`--checkpoints`, or a golden that ran past this run's last cycle) the
+testbench runs the fault-free program with the same options once, on a
+model of its own, before the fault's: once per process in batch mode, once
+more per run with `--fault`.
+
+A run that early stop cut (`checkpoint.cut` not null) is the golden from
+the cut on, so its state at the end is the golden's: `true` by
+construction, with no comparison. On openC906 a cut with `unread`
+registers (set to the golden's values because the golden never reads
+them again) is `true` only when the golden writes each of them at or after
+the cut (its data, as everything else is the golden's); a register the
+golden never writes again keeps the fault's value to the end, so the run
+to the end ends `false`, and the cut run reports what it would have.
 
 ## The target list
 
@@ -178,7 +228,8 @@ A checkpoint is the whole state the rest of the run depends on:
   and the whole RAM).
 
 The file also holds how the run ended (status, crash reason, exit code,
-cycle, and the testbench's state then), the hash of the testbench binary
+cycle, the testbench's state then and, 0.5.0, the model's, for
+state_equal_at_end), the hash of the testbench binary
 and a hash of the program and the `--init-addr` and `--observe` options.
 Its layout is in `tb/checkpoint.h`. With `-` the testbench prints, before
 the result line, a line `hfim-checkpoints <size>`, the file's bytes and a
@@ -268,13 +319,25 @@ Every option above means the same; what differs:
 
   `instret` is the instructions the core retired (its retire port),
   `fim_init_instret` the count with the first instruction of fim_init, and
-  `fault.instret` the count when the fault was written (the instructions
-  retired before the rising edge of its cycle). `--gprs` adds `gprs`
+  `fault.instret` the count when the fault was written: the instructions
+  retired at the rising edges up to and including its cycle's, since the
+  fault is written right after that edge (0.5.0; 0.4.x left out an
+  instruction that retired on that same edge, one short on such a fault). `--gprs` adds `gprs`
   (x1 to x31 at the end), and `--trace-retire` prints `retire <cycle>
   <instret> <pc>` on stderr for every instruction; neither is used by HFIM.
-- `--read-trace` judges no element: `read_trace` is `{"elements": [],
-  "never_read": []}`. The register file has three read ports, forwarding and
-  the FPU's; nothing is pruned as never read on this design.
+- `--read-trace` (0.5.0) judges the 63 registers of the two register files,
+  x1 to x31 and f0 to f31: `elements` are their targets
+  (`x_aq_idu_id_gpr_gated_reg_<n>.reg_dout`,
+  `x_aq_vidu_vid_gpr_reg_fp_<n>.reg_dout`) and `never_read` the ones whose
+  index stood on none of their file's three read ports at any cycle of the
+  run, reset included. A register's flops leave its file only through
+  those muxes, which its index selects (`read_data_<n>` is the register,
+  or the data written to it on the same edge), so a fault there reaches
+  nothing until the register is written again: on the golden every fault
+  on a `never_read` register is masked, at any cycle, for every fault
+  model. The ports are sampled before every rising edge, the cycles the
+  golden's last reads (below) come from. Before 0.5.0 `elements` and
+  `never_read` were empty.
 - A checkpoint's testbench part holds the AXI slave's queues, the counters
   above and the UART, and the RAM as the 8-byte words that differ from the
   program, in address order; the hash is over the model's bytes and that
@@ -287,7 +350,8 @@ Every option above means the same; what differs:
   again: their index is on none of the file's three read ports at any
   cycle from that checkpoint to the golden's end (the golden samples the
   ports every cycle; the last read of each register is in the checkpoint
-  file, after the end record). A register's flops leave its file only
+  file, after the end record, then the model's state at the end and the
+  last cycle each register was written, 0.5.0). A register's flops leave its file only
   through those three muxes, which its index selects, so it reaches
   nothing for the rest of the run, and no record field holds it. The
   testbench sets those registers to the golden's values, evaluates both

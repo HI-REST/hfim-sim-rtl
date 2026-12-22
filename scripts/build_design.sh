@@ -85,12 +85,13 @@ python3 "$ROOT/scripts/state_elements_hier.py" --vlt "${mem[@]}" --exclude exclu
     > "$W/targets.vlt"
 rm -f "$W/ast.json"
 # The register files' read indices and write strobes, read (not written) by
-# the testbench: the golden's last read of each register (checkpoints) and
+# the testbench: the golden's last read and write of each register
+# (checkpoints, state_equal_at_end), --read-trace and
 # --trace-retire.
 for v in dp_gpr_src0_reg dp_gpr_src1_reg dp_gpr_src2_reg dp_gpr_wb0_vld dp_gpr_wb1_vld; do
     echo "public_flat_rd -module \"aq_idu_id_gpr\" -var \"$v\""
 done >> "$W/targets.vlt"
-for v in dp_gpr_fp_src0_reg dp_gpr_fp_src1_reg dp_gpr_fp_src2_reg; do
+for v in dp_gpr_fp_src0_reg dp_gpr_fp_src1_reg dp_gpr_fp_src2_reg vpu_vidu_fp_wb_vld vpu_vidu_fp_wb_reg; do
     echo "public_flat_rd -module \"aq_vidu_vid_gpr_fp\" -var \"$v\""
 done >> "$W/targets.vlt"
 # shellcheck disable=SC2086

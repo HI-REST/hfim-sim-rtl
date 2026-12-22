@@ -76,6 +76,7 @@ static const char* FPR_FMT =
 static const char* GPR_SRC[3] = {"dp_gpr_src0_reg", "dp_gpr_src1_reg", "dp_gpr_src2_reg"};
 static const char* FPR_SRC[3] = {"dp_gpr_fp_src0_reg", "dp_gpr_fp_src1_reg", "dp_gpr_fp_src2_reg"};
 static const char* GPR_WB[2] = {"dp_gpr_wb0_vld", "dp_gpr_wb1_vld"};
+static const char* FPR_WB[2] = {"vpu_vidu_fp_wb_vld", "vpu_vidu_fp_wb_reg"};
 static const int REGS = 64;
 using hfim_ckpt::hash_bytes;
 
@@ -311,12 +312,28 @@ static uint64_t load_elf(const std::vector<char>& img, std::vector<uint8_t>& ram
 
 // -- read trace ------------------------------------------------------------
 
-// --read-trace: the protocol's read trace. This testbench sees no element's
-// every read (the register file has three read ports, operand forwarding and
-// the FPU's; the CSRs are read by csr instructions), so it judges none: an
-// empty `elements`, and nothing is never read. HFIM prunes nothing as never
-// read on this design.
-static std::string trace_json() { return "{\"elements\": [], \"never_read\": []}"; }
+// --read-trace: the protocol's read trace. The testbench sees every read of
+// the two register files' registers (x1..x31, f0..f31): each register's
+// flops leave its file only through the file's three read-port muxes, which
+// its index selects (aq_idu_id_gpr, aq_vidu_vid_gpr_fp), and the indices on
+// those ports are sampled at every cycle, reset included. `elements` are
+// those 63 targets, and `never_read` the ones whose index stood on no read
+// port at any cycle of the run (`read` false). No other element is judged.
+static std::string reg_name(int r) {
+    char nb[256];
+    snprintf(nb, sizeof nb, r < 32 ? GPR_FMT : FPR_FMT, r % 32);
+    return nb;
+}
+
+static std::string trace_json(const std::vector<bool>& read) {
+    std::string el, never;
+    for (int r = 1; r < REGS; r++) {
+        std::string n = json_str(reg_name(r));
+        el += (el.empty() ? "" : ", ") + n;
+        if (!read[r]) never += (never.empty() ? "" : ", ") + n;
+    }
+    return "{\"elements\": [" + el + "], \"never_read\": [" + never + "]}";
+}
 
 // -- targets ---------------------------------------------------------------
 
@@ -535,10 +552,13 @@ static uint64_t state_hash(const std::vector<uint8_t>& model, const std::vector<
     return hash_bytes(bench.data(), bench.size(), hash_bytes(model.data(), model.size()));
 }
 
-// The end of a run, and (a golden) the last cycle each integer register's
-// index stood on a read port of the register file (-1: never).
+// The end of a run, and (a golden) the last cycle each register's index
+// stood on a read port of its register file (-1: never), the model's state
+// at the end (0.5.0) and the last cycle each register was written (-1:
+// never; 0.5.0).
 static std::vector<uint8_t> end_bytes(const End& e, const std::vector<uint8_t>& bench,
-                                      const std::vector<int64_t>& last_read) {
+                                      const std::vector<int64_t>& last_read, const std::vector<uint8_t>& model,
+                                      const std::vector<int64_t>& last_write) {
     hfim_ckpt::Writer w;
     w.str(e.status);
     w.str(e.crash_reason);
@@ -546,8 +566,18 @@ static std::vector<uint8_t> end_bytes(const End& e, const std::vector<uint8_t>& 
     w.put((int64_t)e.cycle);
     w.blob(bench);
     for (int64_t v : last_read) w.put(v);
+    w.blob(model);
+    for (int64_t v : last_write) w.put(v);
     return w.b;
 }
+
+// The fault-free run's end, for a fault run's state_equal_at_end: how it
+// ended, the model's state and the testbench's (bench_bytes) then.
+struct GoldenEnd {
+    bool have = false;
+    End end;
+    std::vector<uint8_t> model, bench;
+};
 
 struct Observe {
     uint64_t addr, size;
@@ -591,6 +621,12 @@ struct Run {
     // The golden's last read cycle of each integer register (its index on
     // a read port of the register file), from the checkpoint file.
     std::vector<int64_t> last_read = std::vector<int64_t>(REGS, -1);
+    // The golden's model state at its end and the last cycle it wrote each
+    // register, from the checkpoint file (0.5.0).
+    std::vector<uint8_t> ck_end_model;
+    std::vector<int64_t> last_write = std::vector<int64_t>(REGS, -1);
+    // What a fault run's end is compared with (state_equal_at_end).
+    GoldenEnd golden;
 };
 
 static void load_checkpoints(Run& run, const std::string& path) {
@@ -607,6 +643,8 @@ static void load_checkpoints(Run& run, const std::string& path) {
     run.ck_end.cycle = r.get<int64_t>();
     run.ck_end_bench = r.blob();
     for (int i = 0; i < REGS; i++) run.last_read[i] = r.get<int64_t>();
+    run.ck_end_model = r.blob();
+    for (int i = 0; i < REGS; i++) run.last_write[i] = r.get<int64_t>();
     if (r.pos != run.ck.end.size()) throw hfim_ckpt::BadCheckpoints("bytes after the golden's end");
     bench_from(run.ck_end_bench, run.ram, false);
     for (const hfim_ckpt::Checkpoint& c : run.ck.cps) bench_from(c.bench, run.ram, false);  // every one readable
@@ -683,7 +721,8 @@ static const char* cause_name(unsigned v) {
 }
 
 static std::string record(const Run& run, const End& end, const Bench& b, const Fault& fault,
-                          const std::string& gprs, const std::string& checkpoint) {
+                          const std::string& gprs, const std::string& checkpoint, const std::vector<bool>& read,
+                          int equal) {
     auto num = [](long long v) { return v < 0 ? std::string("null") : std::to_string(v); };
     std::string o = "{\"protocol\": " + std::to_string(PROTOCOL) + ", \"status\": " + json_str(end.status);
     o += ", \"crash_reason\": " + (end.crash_reason.empty() ? std::string("null") : json_str(end.crash_reason));
@@ -720,9 +759,11 @@ static std::string record(const Run& run, const End& end, const Bench& b, const 
         if (fault.applied)
             o += ", \"before\": " + json_str(words_hex(fault.before)) + ", \"after\": " + json_str(words_hex(fault.after)) +
                  ", \"reapplied\": " + std::to_string(fault.reapplied) + ", \"instret\": " + std::to_string(fault.instret);
-        o += "}";
+        // 0.5.0, last: whether the run's whole state at its end is the
+        // golden's at the golden's end (PROTOCOL.md, State at the end).
+        o += std::string(", \"state_equal_at_end\": ") + (equal ? "true" : "false") + "}";
     }
-    if (run.read_trace) o += ", \"read_trace\": " + trace_json();
+    if (run.read_trace) o += ", \"read_trace\": " + trace_json(read);
     if (!checkpoint.empty()) o += ", \"checkpoint\": " + checkpoint;
     o += "}";
     return o;
@@ -763,8 +804,9 @@ static void diag_diff(Vc906_top* top, const std::vector<uint8_t>& cur, const hfi
 
 // One run on `m`, with the fault resolved on it; its JSON record. From
 // reset, or with --checkpoints from the golden's last checkpoint at or
-// before the fault's cycle (until then the run is the golden).
-static std::string simulate(const Run& run, Fault& fault, Sim& m) {
+// before the fault's cycle (until then the run is the golden). With `out`
+// (a run without a fault) also its end, as a fault run compares it.
+static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out = nullptr) {
     Vc906_top* top = m.top.get();
     const long long max_cycles = run.max_cycles, init_addr = run.init_addr;
     Bench b;
@@ -781,15 +823,19 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
     long long restored = -1, compared = 0, cut = -1, compare_left = 0;
     std::vector<uint8_t> model, bench;
     hfim_ckpt::MemSave saver;
-    // The register file's ports, sampled every cycle by a golden that
-    // records (its last read of each register) and by --trace-retire.
-    std::vector<int64_t> last_read(REGS, -1);
-    std::vector<Element> ports;  // int src 0-2, fp src 0-2, wb0, wb1
-    const bool sample = recording || run.trace_retire;
+    // The register files' ports, sampled every cycle by a golden that
+    // records (its last read and last write of each register), by
+    // --read-trace (whether a register is ever read) and by --trace-retire.
+    std::vector<int64_t> last_read(REGS, -1), last_write(REGS, -1);
+    std::vector<bool> read(REGS, false);
+    std::vector<int> written;  // the registers this cycle's rising edge writes
+    std::vector<Element> ports;  // int src 0-2, fp src 0-2, wb0, wb1, fp wb_vld, fp wb_reg
+    const bool sample = recording || run.trace_retire || run.read_trace;
     if (sample) {
         for (const char* n : GPR_SRC) ports.push_back(Element{std::string(GPR_PORT) + n});
         for (const char* n : FPR_SRC) ports.push_back(Element{std::string(FPR_PORT) + n});
         for (const char* n : GPR_WB) ports.push_back(Element{std::string(GPR_PORT) + n});
+        for (const char* n : FPR_WB) ports.push_back(Element{std::string(FPR_PORT) + n});
         for (Element& e : ports)
             if (!resolve(e)) usage_error("no register-file port " + e.name + " (a build without its .vlt rule)");
     }
@@ -797,6 +843,7 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
     // the ones the golden never reads again to the golden's value.
     std::vector<Element> gpr;
     std::string unread;
+    std::vector<int> unread_regs;
     if (run.checkpoints && fault.on && fault.model == BITFLIP && run.early_stop > 0) {
         gpr.resize(REGS);
         for (int r = 1; r < REGS; r++) {
@@ -876,6 +923,7 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
                                 differ += std::string(differ.empty() ? "" : ", ") + "\"" +
                                           (cand[i] < 32 ? "x" : "f") + std::to_string(cand[i] % 32) + "\"";
                                 write_words(gpr[cand[i]], gold[i]);
+                                unread_regs.push_back(cand[i]);
                             }
                         top->eval();
                         saver.save(*top, f2);
@@ -888,6 +936,7 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
                                 break;
                             }
                         }
+                        unread_regs.clear();
                     }
                 }
                 if (!run.diff_names.empty()) {
@@ -914,10 +963,18 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
             // this rising edge (the values the edge captures).
             for (int i = 0; i < 6; i++) {
                 unsigned idx = read_words(ports[i])[0] & 31;
-                if (i >= 3) last_read[32 + idx] = cycle;  // f0 is a register
-                else if (idx) last_read[idx] = cycle;
+                if (i >= 3) last_read[32 + idx] = cycle, read[32 + idx] = true;  // f0 is a register
+                else if (idx) last_read[idx] = cycle, read[idx] = true;
                 if (run.trace_retire && i < 3 && idx) fprintf(stderr, "rd %lld %u\n", cycle, idx);
             }
+            // The writes this edge makes: an integer register takes the data
+            // of exactly one of wb0 and wb1 (both keep it), a floating-point
+            // one that of the FPU's port when its index is wb_reg.
+            written.clear();
+            uint32_t wb0 = read_words(ports[6])[0], wb1 = read_words(ports[7])[0];
+            for (int r = 1; r < 32; r++)
+                if (((wb0 >> r) & 1) != ((wb1 >> r) & 1)) written.push_back(r);
+            if (read_words(ports[8])[0] & 1) written.push_back(32 + (int)(read_words(ports[9])[0] & 31));
             if (run.trace_retire && top->rst_b)
                 for (int i = 0; i < 2; i++) {
                     uint32_t v = read_words(ports[6 + i])[0];
@@ -967,9 +1024,12 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
 
         top->clk = 1;
         top->eval();
+        for (int r : written) last_write[r] = cycle;
 
+        // The fault is written after this edge: an instruction the edge
+        // retires precedes it (fault.instret counts it, 0.5.0).
         if (fault.on && cycle >= fault.cycle && (fault.model != BITFLIP || cycle == fault.cycle))
-            apply(fault, top, b.instret);
+            apply(fault, top, b.instret + (retire ? 1 : 0));
 
         if (retire) {
             b.instret++;
@@ -1028,16 +1088,44 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
         cycle++;
     }
     end.cycle = cycle;
+    // state_equal_at_end (a fault run): its state at its end is the
+    // golden's at the golden's end, model and testbench byte for byte.
+    int equal = -1;
     if (cut >= 0) {
         // From here on the run is the golden: it ends as the golden did.
+        // Its state is the golden's then, but for registers the golden
+        // never reads again set to the golden's values (`unread`): the run
+        // to the end keeps its own value of such a register until the
+        // golden writes it (with the golden's data, as everything else is
+        // the golden's), so its end is the golden's when the golden writes
+        // each of them at or after the cut.
         end = run.ck_end;
         b = bench_from(run.ck_end_bench, run.ram);
+        equal = 1;
+        for (int r : unread_regs)
+            if (run.last_write[r] < cut) equal = 0;
+    } else if (fault.on || out || recording) {
+        saver.save(*top, model);
+        bench = bench_bytes(b, run.ram);
+        if (fault.on) {
+            const GoldenEnd& g = run.golden;
+            if (!g.have) throw std::logic_error("a fault run without the golden's end");
+            equal = end.status == g.end.status && end.crash_reason == g.end.crash_reason &&
+                    end.exit_code == g.end.exit_code && end.cycle == g.end.cycle && model == g.model &&
+                    bench == g.bench;
+        }
+        if (out) {
+            out->have = true;
+            out->end = end;
+            out->model = model;
+            out->bench = bench;
+        }
     }
 
     if (recording) {
         rec.file.build = hfim_ckpt::build_id();
         rec.file.key = run_key(run.ram, run.entry, run.init_addr, run.observe);
-        rec.file.end = end_bytes(end, bench_bytes(b, run.ram), last_read);
+        rec.file.end = end_bytes(end, bench, last_read, model, last_write);
         hfim_ckpt::write_output(run.checkpoints_out, rec.file.bytes());
     }
     std::string ck;
@@ -1061,7 +1149,27 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m) {
     for (Element& e : ports) vpi_release_handle(e.h);
     for (size_t r = 1; r < gpr.size(); r++)
         if (gpr[r].h) vpi_release_handle(gpr[r].h);
-    return record(run, end, b, fault, gprs, ck);
+    return record(run, end, b, fault, gprs, ck, read, equal);
+}
+
+// The golden's end a fault run is compared with: the checkpoint file's
+// when the golden it holds ended before this run's --max-cycles, else (no
+// checkpoints, or a golden that ran past them) the fault-free run with
+// these options, run here once, on its own model, before any fault's.
+static void golden_end(Run& run) {
+    if (run.checkpoints && run.ck_end.cycle < run.max_cycles) {
+        run.golden.have = true;
+        run.golden.end = run.ck_end;
+        run.golden.model = run.ck_end_model;
+        run.golden.bench = run.ck_end_bench;
+        return;
+    }
+    Run g = run;
+    g.read_trace = g.gprs = g.trace_retire = false;
+    g.diff_names.clear();
+    Fault none;
+    Sim m;
+    simulate(g, none, m, &run.golden);
 }
 
 // Batch mode: one fault per line of stdin, each run from reset on a new
@@ -1164,19 +1272,32 @@ int main(int argc, char** argv) {
         if (program.empty()) usage_error("--program is required");
         load(run, program);
         if (!checkpoints.empty()) checkpoints_from(run, checkpoints);
+        golden_end(run);
         return batch(run);
     }
 
-    Sim m;
-    if (list) return list_targets(names_file);
+    if (list) {
+        Sim m;
+        return list_targets(names_file);
+    }
     if (program.empty()) usage_error("--program is required");
-    try {
-        resolve_fault(fault);
-    } catch (const BadFault& e) {
-        usage_error(e.what());
+    {
+        // The fault is checked on a model of its own, before the program is
+        // read; the golden's end (a fault run) is run before the fault's model.
+        Sim v;
+        try {
+            resolve_fault(fault);
+        } catch (const BadFault& e) {
+            usage_error(e.what());
+        }
+        if (fault.el.h) vpi_release_handle(fault.el.h);
+        fault.el.h = nullptr;
     }
     load(run, program);
     if (!checkpoints.empty()) checkpoints_from(run, checkpoints);
+    if (fault.on) golden_end(run);
+    Sim m;
+    resolve_fault(fault);
     std::string o;
     try {
         o = simulate(run, fault, m);
