@@ -2,11 +2,14 @@
 /* SPDX-License-Identifier: MIT */
 
 /*
- * ways - ten 64-byte lines 4 KiB apart, so all in one D-cache set: with the
- * D-cache on they fill its 8 ways and evict two (write-backs). Each line is
- * written with 8-, 4-, 2- and 1-byte stores, then read back; `result` is
- * the sum of every byte (with MHCR 0x7f the lines' layout in all 8 ways and
- * the dirty bits are what the testbench reads).
+ * ways - ten 64-byte lines 4 KiB apart, so all in one D-cache set (address
+ * bits 11:6). Address bit 12 picks the set's 4-way group (ways 0-3 or 4-7,
+ * aq_lsu_dc.v:1213), and 4 KiB apart it alternates: five lines a group,
+ * which fill its four ways and evict one (a write-back), so all 8 ways
+ * fill and two lines are evicted. Each line is written with 8-, 4-, 2- and
+ * 1-byte stores, then read back; `result` is the sum of every byte (with
+ * MHCR 0x7f the lines' layout in all 8 ways and the dirty bits are what the
+ * testbench reads).
  */
 
 #include "hfim.h"

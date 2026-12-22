@@ -394,7 +394,7 @@ def test_c906_cache_trace_follows_every_line_and_checks_the_layout():
     assert len(ic["layout"]["memories"]) == 16 and [len(w) for w in ic["layout"]["ways"]] == [64, 64]
     assert (ic["layout"]["word_bits"], ic["dirty"], ic["dirty_events"]) == (8, None, [])
     assert (dc["sets"], dc["ways"], dc["events"], dc["dirty_events"]) == (64, 8, [], [])
-    assert dc["check"] == {"valid": 0, "clean": 0, "dirty": 0, "equal": 0, "stored": dc["check"]["stored"]}
+    assert dc["check"] == {"valid": 0, "clean": 0, "dirty": 0, "equal": 0, "stored": dc["check"]["stored"], "drain": 0}
     assert dc["check"]["stored"]["bytes"] == dc["check"]["stored"]["equal"] > 0
     assert {k: v for k, v in g.items() if k != "cache_trace"} == rec(C906)
     for opt in (["--fault", IDATA.format(0, 0) + "[11]:2:1300:bitflip"], ["--batch"]):
@@ -514,11 +514,12 @@ def test_c906_the_result_is_read_through_the_dcache_and_every_line_checks(name, 
 
 
 def test_c906_the_dcache_layout_holds_in_all_eight_ways():
-    """ways.c: ten lines of one set, written with 8-, 4-, 2- and 1-byte
-    stores: every way fills, two lines are evicted (written back), and each
-    line reads back as written (test above). The layout: 512 one-bit words a
-    line, each word of the 256 RAMs in exactly one (line, bit); the dirty
-    bit of way w is bit w % 4 of word (w / 4) << 6 | set."""
+    """ways.c: ten lines of one set 4 KiB apart, written with 8-, 4-, 2- and
+    1-byte stores. Address bit 12 picks the 4-way group, so five lines go to
+    each group: every way fills, one line a group is evicted (written back),
+    and each line reads back as written (test above). The layout: 512
+    one-bit words a line, each word of the 256 RAMs in exactly one (line,
+    bit); the dirty bit of way w is bit w % 4 of word (w / 4) << 6 | set."""
     g = rec(prog("ways", "7f"), "--cache-trace")
     dc = g["cache_trace"]["l1d"]
     lay = dc["layout"]
@@ -529,6 +530,8 @@ def test_c906_the_dcache_layout_holds_in_all_eight_ways():
     assert dc["dirty"]["ways"] == [[w % 4, (w // 4) << 6] for w in range(8)]
     assert len(dc["dirty"]["memories"]) == 4
     assert {line % 8 for c, line, v, t in dc["events"] if v} == set(range(8))
+    # Each way's lines have address bit 12 = way / 4 (the group).
+    assert all((int(t, 16) & 1) == (line % 8) // 4 for c, line, v, t in dc["events"] if v)
     assert g["axi_beats"]["w"] > 0  # the write-backs of the evicted lines
     chk = dc["check"]
     assert chk["valid"] == chk["equal"] and chk["dirty"] > 0 and chk["clean"] > 0
@@ -601,3 +604,68 @@ def test_c906_the_sysmap_patch_moves_only_the_device_access():
     with the same result."""
     g = rec(C906)
     assert (g["cycles"], g["observed"]) == (1699, {"0x80000250": "9b000000"})
+
+
+
+def test_c906_a_store_still_in_the_store_buffer_at_the_end_is_observed(tmp_path):
+    """evict.c: the last of eight stores misses in a D-cache full of dirty
+    lines and waits for a victim's write-back and its fill; the strongly
+    ordered exit store reaches the bus first and ends the run. `observed`
+    is read once the store buffer and the victim buffer are idle (the model
+    clocked on past the end, then put back): every store is there, the
+    stored check counts it, and the record's end (cycles, status, UART) is
+    the run's. With the D-cache off nothing is pending. A fault run is
+    judged the same way, also when early stop cuts it."""
+    obs = [(0x80001000 + 4096 * k, 8) for k in range(8)]
+    want = {hex(a): (0x1111111111111111 * (k + 1)).to_bytes(8, "little").hex() for k, (a, n) in enumerate(obs)}
+    for mhcr in ("7f", "71"):
+        cmd = [str(Path(PREFIX) / "bin" / "hfim-rtl-c906"), "--program", str(PROGS / f"evict_mhcr{mhcr}.elf"),
+               "--max-cycles", "300000", "--init-addr", "0x8000003c"]
+        for a, n in obs:
+            cmd += ["--observe", f"{hex(a)}:{n}"]
+        g = rec(cmd, "--cache-trace")
+        assert (g["status"], g["exit_code"], g["observed"]) == ("completed", 0, want)
+        chk = g["cache_trace"]["l1d"]["check"]
+        assert chk["stored"]["bytes"] == chk["stored"]["equal"] and chk["valid"] == chk["equal"]
+        assert (chk["drain"] > 0) == (mhcr == "7f")
+        assert {k: v for k, v in g.items() if k != "cache_trace"} == rec(cmd)
+    cmd7 = cmd[:2] + [str(PROGS / "evict_mhcr7f.elf")] + cmd[3:]
+    g = rec(cmd7)
+    end = g["cycles"]
+    ck = tmp_path / "ck"
+    run(cmd7, "--checkpoints-out", str(ck))
+    faults = [f"{GPR.format(r)}:{b}:{c}:bitflip" for r in (8, 14, 15) for b in (0, 60) for c in (end - 400, end - 30)]
+    faults += [f"{GPR.format(r)}:3:{end - 2000}:bitflip" for r in (20, 27)]  # cut (x20, x27 unread)
+    faults += [f"memory:0x80008000:8:3:{end - 10}:bitflip", f"memory:0x80001000:8:1:{end - 200}:bitflip",
+               DWORD.format(0, 0, 512) + f":0:{end - 50}:bitflip", f"{GPR.format(15)}:2:{end - 300}:stuck1"]
+    alone = [run(cmd7, "--fault", f)[0] for f in faults]
+    assert batch(cmd7, faults) == alone
+    strip = lambda s: re.sub(r', "checkpoint": \{[^}]*\}', "", s)  # noqa: E731
+    for extra in ([], ["--early-stop", "16"]):
+        assert [strip(s) for s in batch(cmd7, faults, "--checkpoints", str(ck), *extra)] == alone
+    cut = [json.loads(s) for s in batch(cmd7, faults, "--checkpoints", str(ck), "--early-stop", "16")]
+    assert any(r["checkpoint"]["cut"] is not None and r["observed"] == want for r in cut)
+
+
+TAG0 = DCACHE + "x_aq_dcache_tag_array_bank0.x_aq_spsram_64x58_bank0.x_aq_f_spsram_64x58.RAM_DIN_VEC[0]" \
+    ".ram_instance.mem[0]"
+
+
+@pytest.mark.parametrize("name, loads", [("alias", "Z\x00"), ("alias2", "\x00\x00")])
+def test_c906_observed_reads_as_the_rtl_loads_after_a_tag_fault(name, loads):
+    """alias.c and alias2.c: A = 0x80100010 is line 0 (set 0, way 0, group 0).
+    Bit 0 of its tag flipped at 2000 makes the line answer X = A + 0x1000,
+    whose group (address bit 12) is the other one. The program then loads X
+    and A and writes both to the UART: what the RTL's loads return. alias:
+    X has no line of its own, an alias hit, the line moves (X = 0x5a, A =
+    0). alias2: X's own line is valid in group 1 (it was loaded), so the
+    load takes it (X = 0, not the alias's 0x5a). `observed` at a timeout
+    just before the loads predicts both."""
+    cmd = [str(Path(PREFIX) / "bin" / "hfim-rtl-c906"), "--program", str(PROGS / f"{name}_mhcr7f.elf"),
+           "--init-addr", "0x8000003c", "--observe", "0x80100010:1", "--observe", "0x80101010:1",
+           "--fault", f"{TAG0}:0:2000:bitflip"]
+    full = rec(cmd, "--max-cycles", "100000")
+    before = rec(cmd, "--max-cycles", "2240")
+    assert (full["status"], full["uart"], before["status"]) == ("completed", loads, "timeout")
+    x, a = (format(ord(c), "02x") for c in loads)
+    assert before["observed"] == {"0x80100010": a, "0x80101010": x}
