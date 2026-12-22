@@ -384,7 +384,8 @@ static void apply(Fault& f, Vc906_top* top, long long instret) {
 // ends in b = 1 in data 2 and 3 and b = 0 in data 0 and 1 for way 1, the other
 // way round for way 0). The record of the golden checks this layout: every
 // line valid at the end holds the 64 bytes its last fill read from the bus
-// (0.8.0; the AXI read ID 0, the I-cache's refills, aq_ifu_icache.v:1362).
+// (0.8.0; the AXI read IDs 0 and 1, the I-cache's refills and prefetches,
+// aq_ifu_icache.v:1362).
 //
 // D-cache (aq_dcache_top, 32 KiB): 64 sets of 8 ways; ways 0-3 in
 // x_aq_dcache_tag_array_bank0, 4-7 in bank1, each two aq_f_spsram_64x58
@@ -446,7 +447,7 @@ struct Mem {
     }
 };
 
-// The 16-byte blocks the I-cache's refills read (AXI ID 0), the last read
+// The 16-byte blocks the I-cache's fills read (AXI ID 0 or 1), the last read
 // of each: what a line was filled with (0.8.0, the l1i check).
 using Fetched = std::unordered_map<uint64_t, std::vector<uint8_t>>;
 
@@ -479,9 +480,12 @@ struct Cache {
     std::vector<int8_t> valid, dirty;
     std::vector<uint64_t> tag;
     std::vector<std::string> initial, events, dirty_events;
-    // The I-cache (0.8.0): the refills' reads. An address is in one line
-    // only, and only its refill reads it with ID 0, so the last such reads
-    // of a valid line's blocks are what its last fill wrote.
+    // The I-cache (0.8.0): its fills' reads. An address is in one line
+    // only, and only the I-cache's fills read it with ID 0 (a refill,
+    // written when cacheable and without error, :1009) or 1 (a prefetch of
+    // the next line, MHINT.IPLD, decided on a miss before its request and
+    // then written beat by beat, :1163); the LSU's IDs are 4 to 15. So the
+    // last such reads of a valid line's blocks are what its last fill wrote.
     const Fetched* fetched = nullptr;
 
     // Whether a way's tag is in the word of its valid bit (one read).
@@ -1979,7 +1983,7 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         bool done = false;
         if (r) {
             Burst& cur = b.rq.front();
-            if (run.cache_trace && cur.id == 0) {
+            if (run.cache_trace && cur.id <= 1) {
                 uint64_t a = beat_addr(cur) & ~15ull;
                 if (in_ram(a)) {
                     std::vector<uint8_t>& f = fetched[a];

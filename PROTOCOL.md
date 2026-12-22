@@ -613,8 +613,12 @@ reads every line valid at the end against the bytes it should hold
 (`equal` of `valid`: the layout's proof). `null` without a layout. 0.7.0
 compared an I-cache line with the RAM at its address at the end; 0.8.0
 compares it with the 64 bytes its last fill read from the bus (the R beats
-of AXI ID 0, the I-cache's refills, `aq_ifu_icache.v:1362`), exactly what
-the line was written with. The I-cache and the D-cache are not coherent on
+of AXI ID 0, the I-cache's refills, and of ID 1, its prefetches of the next
+line with MHINT.IPLD set, `aq_ifu_icache.v:1362`: a prefetch is decided on
+a miss before its request and then writes every beat into the array,
+`:1163`), exactly what the line was written with. The D-cache's prefetches
+(MHINT.DPLD, `aq_lsu_pfb`) fill through the line fill buffer like any
+refill, so its layout, dirty bits and check hold for them unchanged. The I-cache and the D-cache are not coherent on
 this core: with the D-cache on, a line of code that shares bytes with data
 the program writes can be filled while the data is still dirty in the
 D-cache, and the RAM at the end then differs from the line in bytes the
