@@ -1,0 +1,60 @@
+sysmap: the devices below the RAM strong order and not cacheable
+
+SPDX-FileCopyrightText: 2026 HI-REST and the HFIM contributors
+SPDX-License-Identifier: Apache-2.0
+
+openC906 b0c06eb's sysmap.h maps every physical address below 0x8FFFF000
+(region 0) cacheable and bufferable (flags 01111: strong order, cacheable,
+bufferable, shareable, security). The testbench's devices, the exit device
+at 0x100000 and the UART at 0x10000000 (the QEMU virt map), fall there, so
+with the D-cache on the core would fill 64-byte lines from them and keep
+their stores in the cache. In M-mode with the MMU off the sysmap alone
+gives the attributes (mmu/rtl/aq_mmu_ptw.v:719-720). No SoC with a C906
+publishes its sysmap.h; this patch makes [0, 0x80000000) strong order, not
+cacheable, not bufferable (10011, the flags of upstream's region 1 and of
+Linux's IO type, _PAGE_IO_THEAD) and keeps upstream's map from 0x80000000
+up (the RAM 0x80000000-0x8FFFEFFF keeps 01111), merging upstream's regions
+4 and 5 (adjacent, both 01111) to free the region. Applied by
+scripts/build_design.sh and scripts/dead_elements.sh to a scratch copy; the
+vendored file is upstream's.
+
+diff --git a/C906_RTL_FACTORY/gen_rtl/mmu/rtl/sysmap.h b/C906_RTL_FACTORY/gen_rtl/mmu/rtl/sysmap.h
+--- a/C906_RTL_FACTORY/gen_rtl/mmu/rtl/sysmap.h
++++ b/C906_RTL_FACTORY/gen_rtl/mmu/rtl/sysmap.h
+@@ -16,20 +16,25 @@
+ // ADDR is 28-bit, 4K address
+ // Flag includes: Strong Order, Cacheable, Bufferable, Shareable, Security
+ 
+-  `define SYSMAP_BASE_ADDR0  28'h8ffff
+-  `define SYSMAP_FLG0        5'b01111
+-  
+-  `define SYSMAP_BASE_ADDR1  28'hbffff
+-  `define SYSMAP_FLG1        5'b10011
++  // hfim-sim-rtl (designs/c906/patches/0002): the testbench's devices
++  // (exit 0x100000, UART 0x10000000) lie below the RAM. Physical addresses
++  // below 0x80000000 are strong order, not cacheable, not bufferable (the
++  // flags of upstream's region 1, region 2 here); from 0x80000000 up it is
++  // upstream's, its regions 4 and 5 (both 01111, adjacent) merged into one.
++  `define SYSMAP_BASE_ADDR0  28'h80000
++  `define SYSMAP_FLG0        5'b10011
++
++  `define SYSMAP_BASE_ADDR1  28'h8ffff
++  `define SYSMAP_FLG1        5'b01111
+   
+-  `define SYSMAP_BASE_ADDR2  28'hcffff
+-  `define SYSMAP_FLG2        5'b00011
++  `define SYSMAP_BASE_ADDR2  28'hbffff
++  `define SYSMAP_FLG2        5'b10011
+   
+-  `define SYSMAP_BASE_ADDR3  28'heffff
+-  `define SYSMAP_FLG3        5'b01101
++  `define SYSMAP_BASE_ADDR3  28'hcffff
++  `define SYSMAP_FLG3        5'b00011
+   
+-  `define SYSMAP_BASE_ADDR4  28'hfffff
+-  `define SYSMAP_FLG4        5'b01111
++  `define SYSMAP_BASE_ADDR4  28'heffff
++  `define SYSMAP_FLG4        5'b01101
+   
+   `define SYSMAP_BASE_ADDR5  28'h3ffffff
+   `define SYSMAP_FLG5        5'b01111
