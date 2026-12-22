@@ -25,7 +25,7 @@
 //                 [--observe ADDR:SIZE]... [--fault TARGET:BIT:CYCLE:MODEL]
 //                 [--read-trace] [--checkpoints-out <file|-> [--checkpoint-count N]]
 //                 [--checkpoints <file|-> [--early-stop M]] [--gprs] [--trace-retire]
-//                 [--sp-min] [--ram-trace] [--cache-trace]
+//                 [--sp-min] [--ram-trace] [--cache-trace] [--mhcr-trace]
 //   hfim-rtl-c906 --batch --program <elf|-> [--max-cycles N] [--init-addr A]
 //                 [--observe ADDR:SIZE]... [--read-trace]
 //                 [--checkpoints <file|-> [--early-stop M]]
@@ -43,6 +43,12 @@
 // 0.7.0: the design's memories are targets too, one per memory; a fault in
 // a word is mem[INDEX]:BIT:CYCLE:MODEL. --cache-trace adds to a fault-free
 // record each L1 cache line's valid bit and tag over the run (Caches).
+//
+// 0.8.0: the devices are strong order and not cacheable (the sysmap patch),
+// `observed` is read through the D-cache when MHCR.DE is set, the D-cache's
+// line layout, dirty bits and check are in --cache-trace, a D-cache data
+// word's fault has its cache_line, and --mhcr-trace adds MHCR over the run
+// (PROTOCOL.md, D-cache and MHCR).
 
 #include "Vc906_top.h"
 #include "verilated.h"
@@ -52,6 +58,7 @@
 
 #include <elf.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -60,10 +67,12 @@
 #include <deque>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 static const int PROTOCOL = 1;
@@ -237,8 +246,8 @@ struct Fault {
     std::vector<uint32_t> before, after;
     long long reapplied = 0;  // stuck-at: later edges where the bit had to be forced again
     long long instret = -1;   // instructions retired when it was first written
-    // 0.7.0, a word of the I-cache's data array: its line when first
-    // written (record "cache_line").
+    // 0.7.0, a word of the I-cache's data array (0.8.0: or the
+    // D-cache's): its line when first written (record "cache_line").
     std::string cache_line;
 };
 
@@ -374,39 +383,73 @@ static void apply(Fault& f, Vc906_top* top, long long instret) {
 // way 1 writes word j into data j, way 0 into data (j+2)%4; each way's index
 // ends in b = 1 in data 2 and 3 and b = 0 in data 0 and 1 for way 1, the other
 // way round for way 0). The record of the golden checks this layout: every
-// line valid at the end holds the RAM's 64 bytes at its address.
+// line valid at the end holds the 64 bytes its last fill read from the bus
+// (0.8.0; the AXI read IDs 0 and 1, the I-cache's refills and prefetches,
+// aq_ifu_icache.v:1362).
 //
 // D-cache (aq_dcache_top, 32 KiB): 64 sets of 8 ways; ways 0-3 in
 // x_aq_dcache_tag_array_bank0, 4-7 in bank1, each two aq_f_spsram_64x58
 // (x_aq_spsram_64x58_bank0: ways 0 and 1 of the four, bank1: 2 and 3) of 58
 // one-bit RAMs, RAM_DIN_VEC[n].ram_instance.mem: per way 29 bits, the tag in
-// bits 0-27 and the valid bit 28 (way 1 of the pair from bit 29). Its data
-// layout is not given (the template keeps the D-cache off).
+// bits 0-27 and the valid bit 28 (way 1 of the pair from bit 29). 0.8.0, the
+// data (family cache_l1d): four banks x_aq_dcache_data_array_bank<k> of 64
+// one-bit RAMs (bit n of an 8-byte word) of 1024 words. A line fill
+// (aq_lsu_lfb.v:1088-1108, aq_lsu_arb.v:661-664) writes way f = w % 4 of tag
+// bank t = w / 4, 16-byte quarter q, its 8-byte half d into bank
+// 2 * (f / 2) + (d ^ f % 2) at word t << 9 | set << 3 | q << 1 | d. The dirty
+// bits: x_aq_dcache_dirty_array, eight one-bit RAMs of 128 words, bit f of
+// word t << 6 | set (aq_lsu_lfb.v:1084-1087; bits 4-7 the set's replacement
+// pointer). The golden checks the layout: a clean line holds the RAM at its
+// address, a dirty one the core's stores (the store buffer's entries as
+// they leave it, aq_lsu_stb_entry.v:455).
 //
 // Every tag RAM latches the set it accesses in addr_holding, and writes
 // only that set: after each rising edge the trace reads the lines of the
 // set each tag RAM's addr_holding names, and records every change.
 static const char* ICACHE = "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_ifu_top.x_aq_ifu_icache.";
 static const char* DCACHE = "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_lsu_top.x_aq_dcache_top.";
+// The store buffer's four entries (0.8.0, the core's stores): the pop strobe
+// (public through the build's .vlt), the state, address, data, byte strobes.
+static const char* STB = "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_lsu_top.x_aq_lsu_stb.x_aq_lsu_stb_entry_";
+static const char* STB_VARS[5] = {"stb_entry_pop_vld_x", "stb_cur_state", "stb_entry_pa", "stb_entry_data",
+                                  "stb_entry_bytes_vld"};
+static const int STB_DEPTH = 4;
+static const uint32_t STB_WRDL = 7;  // a cache operation's last state (aq_lsu_stb_entry.v:332)
 
-// One memory of the design, its words resolved on first use.
+// One memory of the design, its words resolved on first use (by index
+// from the memory's handle: a D-cache line is 512 words).
 struct Mem {
     std::string name;
     std::vector<Element> word;
+    vpiHandle base = nullptr;
     Mem(const std::string& n, int depth) : name(n), word(depth) {}
     Element& at(int i) {
         Element& e = word[i];
         if (!e.h) {
             e.name = name + "[" + std::to_string(i) + "]";
-            if (!resolve(e)) usage_error("no memory word " + e.name + " (a build without the memories)");
+            if (!base) {
+                std::string full = SCOPE + name;
+                base = vpi_handle_by_name((PLI_BYTE8*)full.c_str(), nullptr);
+                if (!base || vpi_get(vpiType, base) != vpiMemory)
+                    usage_error("no memory " + name + " (a build without the memories)");
+            }
+            e.h = vpi_handle_by_index(base, (PLI_INT32)i);
+            e.width = e.h ? vpi_get(vpiSize, e.h) : 0;
+            if (e.width <= 0) usage_error("no memory word " + e.name);
         }
         return e;
     }
+    uint32_t bits(int i) { return read_words(at(i))[0]; }
     void release() {
         for (Element& e : word)
             if (e.h) vpi_release_handle(e.h), e.h = nullptr;
+        if (base) vpi_release_handle(base), base = nullptr;
     }
 };
+
+// The 16-byte blocks the I-cache's fills read (AXI ID 0 or 1), the last read
+// of each: what a line was filled with (0.8.0, the l1i check).
+using Fetched = std::unordered_map<uint64_t, std::vector<uint8_t>>;
 
 struct Way {
     int ram;                              // the tag RAM (Cache::addr) that holds it
@@ -420,16 +463,30 @@ struct Cache {
     std::vector<Element> addr;  // each tag RAM's addr_holding
     std::vector<Mem> mems;      // the tag arrays' memories
     std::vector<Way> way;
-    // The data layout (empty: not given): per way, the line's bytes in
-    // address order as (data memory, low index bits); the word is
+    // The data layout (empty: not given): per way, the words that hold the
+    // line in the order of its bits (bit 0 of byte 0 first), each word_bits
+    // wide, as (data memory, low index bits); the word is
     // set << set_shift | low.
     std::vector<Mem> data;
-    int set_shift = 0;
-    std::vector<std::vector<std::pair<int, int>>> bytes;
-    // The trace: each line's valid bit and tag at the last read.
-    std::vector<int8_t> valid;
+    int set_shift = 0, word_bits = 8;
+    std::vector<std::vector<std::pair<int, int>>> cells;
+    // 0.8.0, the D-cache's dirty bits: the dirty RAMs' addr_holding, the
+    // RAMs and per way (memory, low), the bit set << dirty_shift | low.
+    Element dirty_addr;
+    std::vector<Mem> dirty_mems;
+    std::vector<std::pair<int, int>> dirty_cell;
+    int dirty_shift = 0;
+    // The trace: each line's valid bit and tag (and dirty bit) at the last read.
+    std::vector<int8_t> valid, dirty;
     std::vector<uint64_t> tag;
-    std::vector<std::string> initial, events;
+    std::vector<std::string> initial, events, dirty_events;
+    // The I-cache (0.8.0): its fills' reads. An address is in one line
+    // only, and only the I-cache's fills read it with ID 0 (a refill,
+    // written when cacheable and without error, :1009) or 1 (a prefetch of
+    // the next line, MHINT.IPLD, decided on a miss before its request and
+    // then written beat by beat, :1163); the LSU's IDs are 4 to 15. So the
+    // last such reads of a valid line's blocks are what its last fill wrote.
+    const Fetched* fetched = nullptr;
 
     // Whether a way's tag is in the word of its valid bit (one read).
     bool cheap(int w) const {
@@ -455,9 +512,37 @@ struct Cache {
     std::string line_json(int line, bool v, uint64_t t) const {
         return "[" + std::to_string(line) + ", " + (v ? "1" : "0") + ", " + json_str(hex64(t)) + "]";
     }
+    bool line_dirty(int set, int w) {
+        const auto& c = dirty_cell[w];
+        return dirty_mems[c.first].bits((set << dirty_shift) | c.second) & 1;
+    }
+    // The line's bytes as its data words hold them.
+    std::vector<uint8_t> line_data(int set, int w) {
+        std::vector<uint8_t> o(line_bytes, 0);
+        uint32_t mask = word_bits >= 32 ? ~0u : (1u << word_bits) - 1;
+        int bit = 0;
+        for (const auto& c : cells[w]) {
+            uint32_t v = data[c.first].bits((set << set_shift) | c.second) & mask;
+            for (int k = 0; k < word_bits; k++, bit++)
+                if ((v >> k) & 1) o[bit / 8] |= (uint8_t)(1u << (bit % 8));
+        }
+        return o;
+    }
+    // Byte b of the line (a D-cache read: only its 8 one-bit words).
+    uint8_t line_byte(int set, int w, int b) {
+        uint8_t o = 0;
+        int per = 8 / word_bits;
+        for (int k = 0; k < per; k++) {
+            const auto& c = cells[w][b * per + k];
+            uint32_t v = data[c.first].bits((set << set_shift) | c.second) & ((1u << word_bits) - 1);
+            o |= (uint8_t)(v << (k * word_bits));
+        }
+        return o;
+    }
     // The state at reset, before the first cycle.
     void start() {
         valid.assign(sets * ways, 0);
+        dirty.assign(sets * ways, 0);
         tag.assign(sets * ways, 0);
         for (int set = 0; set < sets; set++)
             for (int w = 0; w < ways; w++) {
@@ -487,77 +572,126 @@ struct Cache {
                 events.push_back("[" + std::to_string(cycle) + ", " + line_json(line, v, t).substr(1));
             }
         }
+        if (dirty_addr.h) {
+            // The set the dirty RAMs accessed, in their index (tag bank and set).
+            uint32_t idx = read_words(dirty_addr)[0];
+            int set = (int)((idx >> dirty_shift) % (uint32_t)sets);
+            int low = (int)(idx & ~((uint32_t)(sets - 1) << dirty_shift));
+            for (int w = 0; w < ways; w++) {
+                if (dirty_cell[w].second != low) continue;
+                int line = set * ways + w;
+                bool d = line_dirty(set, w);
+                if (d == (bool)dirty[line]) continue;
+                dirty[line] = d;
+                dirty_events.push_back("[" + std::to_string(cycle) + ", " + std::to_string(line) + ", " +
+                                       (d ? "1" : "0") + "]");
+            }
+        }
     }
     // The address of the line (set, way) with tag t.
     uint64_t address(int set, uint64_t t) const {
         return (t << tag_low) | (((uint64_t)set * line_bytes) & ((1ull << tag_low) - 1));
     }
-    // A data word's line: its set, way and the byte of the line it holds
+    // A data word's line: its set, way and the cell of the line it is
     // (false: not a data word of this cache).
-    bool line_of(const std::string& name, int& set, int& w, int& byte) const {
+    bool line_of(const std::string& name, int& set, int& w, int& cell) const {
         size_t lb = name.rfind('[');
-        if (lb == std::string::npos || bytes.empty()) return false;
+        if (lb == std::string::npos || cells.empty()) return false;
         std::string base = name.substr(0, lb);
         long idx = strtol(name.c_str() + lb + 1, nullptr, 10);
         for (size_t m = 0; m < data.size(); m++) {
             if (data[m].name != base) continue;
-            int low = (int)(idx & ((1 << set_shift) - 1));
-            set = (int)(idx >> set_shift);
+            int low = (int)(idx & ~((long)(sets - 1) << set_shift));
+            set = (int)((idx >> set_shift) & (sets - 1));
             for (w = 0; w < ways; w++)
-                for (byte = 0; byte < (int)bytes[w].size(); byte++)
-                    if (bytes[w][byte] == std::make_pair((int)m, low)) return true;
+                for (cell = 0; cell < (int)cells[w].size(); cell++)
+                    if (cells[w][cell] == std::make_pair((int)m, low)) return true;
         }
         return false;
     }
+    static std::string pairs_json(const std::vector<std::pair<int, int>>& v) {
+        std::string o = "[";
+        for (size_t b = 0; b < v.size(); b++)
+            o += (b ? ", [" : "[") + std::to_string(v[b].first) + ", " + std::to_string(v[b].second) + "]";
+        return o + "]";
+    }
     std::string layout_json() const {
-        if (bytes.empty()) return "null";
-        std::string o = "{\"set_shift\": " + std::to_string(set_shift) + ", \"memories\": [";
+        if (cells.empty()) return "null";
+        std::string o = "{\"set_shift\": " + std::to_string(set_shift) + ", \"word_bits\": " +
+                        std::to_string(word_bits) + ", \"memories\": [";
         for (size_t m = 0; m < data.size(); m++) o += (m ? ", " : "") + json_str(data[m].name);
         o += "], \"ways\": [";
-        for (int w = 0; w < ways; w++) {
-            o += w ? ", [" : "[";
-            for (size_t b = 0; b < bytes[w].size(); b++)
-                o += (b ? ", [" : "[") + std::to_string(bytes[w][b].first) + ", " + std::to_string(bytes[w][b].second) + "]";
-            o += "]";
-        }
+        for (int w = 0; w < ways; w++) o += (w ? ", " : "") + pairs_json(cells[w]);
         return o + "]}";
     }
-    // At the end of the run: every valid line against the RAM (the layout's
-    // check), "null" without a layout.
-    std::string check_json(const std::vector<uint8_t>& ram) {
-        if (bytes.empty()) return "null";
-        int n = 0, equal = 0;
+    std::string dirty_json() const {
+        if (dirty_mems.empty()) return "null";
+        std::string o = "{\"set_shift\": " + std::to_string(dirty_shift) + ", \"memories\": [";
+        for (size_t m = 0; m < dirty_mems.size(); m++) o += (m ? ", " : "") + json_str(dirty_mems[m].name);
+        return o + "], \"ways\": " + pairs_json(dirty_cell) + "}";
+    }
+    // At the end of the run: every valid line against what it should hold
+    // (the layout's check), "null" without a layout. The I-cache: the bytes
+    // its last fill read; the D-cache: a clean line the RAM at its address,
+    // a dirty one the core's stores (`stores`, over the RAM at reset), and
+    // `stored`, the stored bytes read as `observed` reads them.
+    std::string check_json(const std::vector<uint8_t>& ram, const std::vector<uint8_t>& ram0,
+                           const std::map<uint64_t, uint8_t>& stores, const std::string& stored) {
+        if (cells.empty()) return "null";
+        int n = 0, equal = 0, nd = 0;
         for (int set = 0; set < sets; set++)
             for (int w = 0; w < ways; w++) {
                 uint64_t t;
                 if (!read(set, w, t, true)) continue;
                 n++;
                 uint64_t a = address(set, t);
-                bool same = a >= RAM_BASE && a + line_bytes <= RAM_BASE + RAM_BYTES;
-                for (int b = 0; same && b < line_bytes; b++) {
-                    auto c = bytes[w][b];
-                    uint32_t v = read_words(data[c.first].at((set << set_shift) | c.second))[0] & 0xff;
-                    same = v == ram[a - RAM_BASE + b];
+                std::vector<uint8_t> want;
+                bool d = !dirty_mems.empty() && line_dirty(set, w);
+                nd += d;
+                if (fetched) {
+                    for (int q = 0; q < line_bytes / 16; q++) {
+                        auto it = fetched->find(a + 16 * q);
+                        if (it == fetched->end()) break;
+                        want.insert(want.end(), it->second.begin(), it->second.end());
+                    }
+                } else if (a >= RAM_BASE && a + line_bytes <= RAM_BASE + RAM_BYTES) {
+                    uint64_t off = a - RAM_BASE;
+                    want.assign(ram.begin() + off, ram.begin() + off + line_bytes);
+                    if (d)
+                        for (int b = 0; b < line_bytes; b++) {
+                            auto it = stores.find(off + b);
+                            want[b] = it != stores.end() ? it->second : ram0[off + b];
+                        }
                 }
-                equal += same;
+                equal += want == line_data(set, w);
             }
-        return "{\"valid\": " + std::to_string(n) + ", \"equal\": " + std::to_string(equal) + "}";
+        std::string o = "{\"valid\": " + std::to_string(n);
+        if (!dirty_mems.empty())
+            o += ", \"clean\": " + std::to_string(n - nd) + ", \"dirty\": " + std::to_string(nd);
+        o += ", \"equal\": " + std::to_string(equal);
+        if (!stored.empty()) o += ", \"stored\": " + stored;
+        return o + "}";
     }
-    std::string json(const std::vector<uint8_t>& ram) {
+    std::string json(const std::vector<uint8_t>& ram, const std::vector<uint8_t>& ram0,
+                     const std::map<uint64_t, uint8_t>& stores, const std::string& stored) {
         std::string o = "{\"sets\": " + std::to_string(sets) + ", \"ways\": " + std::to_string(ways) +
                         ", \"line_bytes\": " + std::to_string(line_bytes) + ", \"tag_low_bit\": " +
                         std::to_string(tag_low) + ", \"initial\": [";
         for (size_t i = 0; i < initial.size(); i++) o += (i ? ", " : "") + initial[i];
         o += "], \"events\": [";
         for (size_t i = 0; i < events.size(); i++) o += (i ? ", " : "") + events[i];
-        o += "], \"layout\": " + layout_json() + ", \"check\": " + check_json(ram) + "}";
+        o += "], \"layout\": " + layout_json() + ", \"dirty\": " + dirty_json() + ", \"dirty_events\": [";
+        for (size_t i = 0; i < dirty_events.size(); i++) o += (i ? ", " : "") + dirty_events[i];
+        o += "], \"check\": " + check_json(ram, ram0, stores, stored) + "}";
         return o;
     }
     void release() {
         for (Element& e : addr)
             if (e.h) vpi_release_handle(e.h), e.h = nullptr;
+        if (dirty_addr.h) vpi_release_handle(dirty_addr.h), dirty_addr.h = nullptr;
         for (Mem& m : mems) m.release();
         for (Mem& m : data) m.release();
+        for (Mem& m : dirty_mems) m.release();
     }
 };
 
@@ -582,14 +716,14 @@ static Cache icache() {
                                     std::to_string(i) + ".x_aq_f_spsram_2048x32.ram" + std::to_string(k) + ".mem",
                                 2048);
     c.set_shift = 3;
-    c.bytes.assign(2, {});
+    c.cells.assign(2, {});
     for (int w = 0; w < 2; w++)
         for (int q = 0; q < 4; q++)
             for (int j = 0; j < 4; j++)
                 for (int k = 0; k < 4; k++) {
                     int i = w == 1 ? j : (j + 2) % 4;
                     int b = w == 1 ? (i >= 2) : (i < 2);
-                    c.bytes[w].push_back({i * 4 + k, q * 2 + b});
+                    c.cells[w].push_back({i * 4 + k, q * 2 + b});
                 }
     return c;
 }
@@ -614,7 +748,141 @@ static Cache dcache() {
         for (int b = 0; b < 28; b++) wy.tag.push_back({base + b, 0});
         c.way.push_back(wy);
     }
+    // The data (0.8.0): memory k * 64 + n is bank k's bit n.
+    for (int k = 0; k < 4; k++)
+        for (int n = 0; n < 64; n++)
+            c.data.emplace_back(std::string(DCACHE) + "x_aq_dcache_data_array_bank" + std::to_string(k) +
+                                    ".x_aq_spsram_1024x64.x_aq_f_spsram_1024x64.RAM_DIN_VEC[" + std::to_string(n) +
+                                    "].ram_instance.mem",
+                                1024);
+    c.set_shift = 3;
+    c.word_bits = 1;
+    c.cells.assign(8, {});
+    for (int w = 0; w < 8; w++) {
+        int t = w / 4, f = w % 4;
+        for (int byte = 0; byte < 64; byte++) {
+            int q = byte >> 4, d = (byte >> 3) & 1, i = byte & 7;
+            int bank = 2 * (f / 2) + (d ^ (f % 2));
+            for (int j = 0; j < 8; j++) c.cells[w].push_back({bank * 64 + 8 * i + j, t << 9 | q << 1 | d});
+        }
+    }
+    std::string dirty = std::string(DCACHE) + "x_aq_dcache_dirty_array.x_aq_spsram_128x8.x_aq_f_spsram_128x8.";
+    c.dirty_addr = Element{dirty + "addr_holding"};
+    if (!resolve(c.dirty_addr)) usage_error("no state element " + c.dirty_addr.name);
+    for (int f = 0; f < 4; f++)
+        c.dirty_mems.emplace_back(dirty + "RAM_DIN_VEC[" + std::to_string(f) + "].ram_instance.mem", 128);
+    for (int w = 0; w < 8; w++) c.dirty_cell.push_back({w % 4, (w / 4) << 6});
     return c;
+}
+
+// -- the D-cache view and the MHCR (0.8.0) -----------------------------------
+
+struct Observe {
+    uint64_t addr, size;
+};
+
+
+static const char* CP0 = "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_cp0_top.x_aq_cp0_regs.x_aq_cp0_ext_csr.";
+// MHCR's flip-flops and their bits (aq_cp0_ext_csr.v:724): ie 0, de 1, wa 2,
+// rse 4, bpe 5, btbe 6; WB (bit 3) and WBR (bit 8) are the constant 1
+// (:694, :670), IBPE (bit 7) the constant 0 (:672).
+static const char* MHCR_FLOP[6] = {"ie", "de", "wa", "rse", "bpe", "btbe"};
+static const int MHCR_BIT[6] = {0, 1, 2, 4, 5, 6};
+static const uint64_t MHCR_CONST = (1u << 3) | (1u << 8);
+
+struct Mhcr {
+    std::vector<Element> flop;
+    void resolve_all() {
+        for (const char* n : MHCR_FLOP) {
+            flop.push_back(Element{std::string(CP0) + n});
+            if (!resolve(flop.back())) usage_error("no state element " + flop.back().name);
+        }
+    }
+    uint64_t value() {
+        uint64_t v = MHCR_CONST;
+        for (int i = 0; i < 6; i++) v |= (uint64_t)(read_words(flop[i])[0] & 1) << MHCR_BIT[i];
+        return v;
+    }
+    void release() {
+        for (Element& e : flop)
+            if (e.h) vpi_release_handle(e.h), e.h = nullptr;
+    }
+};
+
+// Whether MHCR.DE is set now (the D-cache on).
+static bool dcache_on() {
+    Element de{std::string(CP0) + "de"};
+    if (!resolve(de)) usage_error("no state element " + de.name);
+    bool on = read_words(de)[0] & 1;
+    vpi_release_handle(de.h);
+    return on;
+}
+
+// The bytes [addr, addr + size) of the RAM as a load of the core reads
+// them now. With the D-cache on (`dc` not null) the load looks up the four
+// ways of the group its address bit 12 picks (aq_lsu_dc.v:1213, M-mode: the
+// virtual index is the physical address) and ORs the data of every way
+// that hits there (:1936-1939); with no hit there but one in the other
+// group (an alias, :1220-1224, which only a fault in a tag makes in M-mode)
+// the line is moved: the refill takes the alias line's data from the
+// victim buffer (aq_lsu_vb.v, VB_ALIAS_REQ/WFC), the OR of the other
+// group's hits. Otherwise the byte comes from the RAM. `ways` keeps each
+// line's lookup (line address -> bit mask of the ways read) across calls.
+static std::vector<uint8_t> view(Cache* dc, const std::vector<uint8_t>& ram, uint64_t addr, uint64_t size,
+                                 std::map<uint64_t, int>& ways) {
+    std::vector<uint8_t> o(ram.begin() + (addr - RAM_BASE), ram.begin() + (addr - RAM_BASE + size));
+    if (!dc) return o;
+    for (uint64_t k = 0; k < size; k++) {
+        uint64_t a = addr + k, la = a & ~(uint64_t)(dc->line_bytes - 1);
+        int set = (int)((a / dc->line_bytes) % (uint64_t)dc->sets);
+        auto it = ways.find(la);
+        if (it == ways.end()) {
+            int hit = 0;
+            for (int w = 0; w < dc->ways; w++) {
+                uint64_t t;
+                if (dc->read(set, w, t, true) && t == (a >> dc->tag_low)) hit |= 1 << w;
+            }
+            int own = (int)((a >> 12) & 1);
+            int mine = hit & (0xf << (4 * own)), alias = hit & (0xf << (4 * (1 - own)));
+            it = ways.emplace(la, mine ? mine : alias).first;
+        }
+        if (it->second) {
+            uint8_t v = 0;
+            for (int w = 0; w < dc->ways; w++)
+                if (it->second & (1 << w)) v |= dc->line_byte(set, w, (int)(a - la));
+            o[k] = v;
+        }
+    }
+    return o;
+}
+
+// The record's `observed`: the --observe bytes as a load reads them at
+// the end (0.8.0: through the D-cache when MHCR.DE is set).
+struct Pending;
+static std::string observed_json(const std::vector<Observe>& observe, const std::vector<uint8_t>& ram,
+                                 const Pending& pend);
+static std::string observed_json_impl(const std::vector<Observe>& observe, const std::vector<uint8_t>& ram,
+                                      const std::map<uint64_t, uint8_t>& over) {
+    std::unique_ptr<Cache> dc;
+    if (!observe.empty() && dcache_on()) dc = std::make_unique<Cache>(dcache());
+    std::map<uint64_t, int> ways;
+    std::string o = "{";
+    for (size_t i = 0; i < observe.size(); i++) {
+        std::string h;
+        std::vector<uint8_t> bytes = view(dc.get(), ram, observe[i].addr, observe[i].size, ways);
+        for (uint64_t k = 0; k < observe[i].size; k++) {
+            auto it = over.find(observe[i].addr - RAM_BASE + k);
+            if (it != over.end()) bytes[k] = it->second;
+        }
+        for (uint8_t v : bytes) {
+            char hb[4];
+            snprintf(hb, sizeof hb, "%02x", v);
+            h += hb;
+        }
+        o += (i ? ", " : "") + json_str(hex64(observe[i].addr)) + ": " + json_str(h);
+    }
+    if (dc) dc->release();
+    return o + "}";
 }
 
 // -- program ---------------------------------------------------------------
@@ -923,7 +1191,7 @@ static uint64_t state_hash(const std::vector<uint8_t>& model, const std::vector<
 // never; 0.5.0).
 static std::vector<uint8_t> end_bytes(const End& e, const std::vector<uint8_t>& bench,
                                       const std::vector<int64_t>& last_read, const std::vector<uint8_t>& model,
-                                      const std::vector<int64_t>& last_write) {
+                                      const std::vector<int64_t>& last_write, const std::string& observed) {
     hfim_ckpt::Writer w;
     w.str(e.status);
     w.str(e.crash_reason);
@@ -933,6 +1201,7 @@ static std::vector<uint8_t> end_bytes(const End& e, const std::vector<uint8_t>& 
     for (int64_t v : last_read) w.put(v);
     w.blob(model);
     for (int64_t v : last_write) w.put(v);
+    w.str(observed);  // 0.8.0: the record's `observed` (and `observed_pending`), for a cut run
     return w.b;
 }
 
@@ -942,10 +1211,6 @@ struct GoldenEnd {
     bool have = false;
     End end;
     std::vector<uint8_t> model, bench;
-};
-
-struct Observe {
-    uint64_t addr, size;
 };
 
 // What the run depends on besides the build: the RAM at reset (the program),
@@ -978,6 +1243,8 @@ struct Run {
     // 0.7.0, a run without a fault: --cache-trace, each L1 line's valid
     // bit and tag over the run (Caches).
     bool cache_trace = false;
+    // 0.8.0, a run without a fault: --mhcr-trace, MHCR over the run.
+    bool mhcr_trace = false;
     // --diff-names FILE (a diagnosis, not used by HFIM): at each compared
     // checkpoint whose state differs, print on stderr which of the named
     // elements differ from the golden's, and which testbench fields.
@@ -996,6 +1263,8 @@ struct Run {
     // register, from the checkpoint file (0.5.0).
     std::vector<uint8_t> ck_end_model;
     std::vector<int64_t> last_write = std::vector<int64_t>(REGS, -1);
+    // The golden's `observed` at its end (0.8.0), what a cut run reports.
+    std::string ck_end_observed;
     // What a fault run's end is compared with (state_equal_at_end).
     GoldenEnd golden;
 };
@@ -1016,6 +1285,7 @@ static void load_checkpoints(Run& run, const std::string& path) {
     for (int i = 0; i < REGS; i++) run.last_read[i] = r.get<int64_t>();
     run.ck_end_model = r.blob();
     for (int i = 0; i < REGS; i++) run.last_write[i] = r.get<int64_t>();
+    run.ck_end_observed = r.str();
     if (r.pos != run.ck.end.size()) throw hfim_ckpt::BadCheckpoints("bytes after the golden's end");
     bench_from(run.ck_end_bench, run.ram, false);
     for (const hfim_ckpt::Checkpoint& c : run.ck.cps) bench_from(c.bench, run.ram, false);  // every one readable
@@ -1093,7 +1363,7 @@ static const char* cause_name(unsigned v) {
 
 static std::string record(const Run& run, const End& end, const Bench& b, const Fault& fault,
                           const std::string& gprs, const std::string& checkpoint, const std::vector<bool>& read,
-                          int equal, const std::string& golden) {
+                          int equal, const std::string& golden, const std::string& observed) {
     auto num = [](long long v) { return v < 0 ? std::string("null") : std::to_string(v); };
     std::string o = "{\"protocol\": " + std::to_string(PROTOCOL) + ", \"status\": " + json_str(end.status);
     o += ", \"crash_reason\": " + (end.crash_reason.empty() ? std::string("null") : json_str(end.crash_reason));
@@ -1108,17 +1378,7 @@ static std::string record(const Run& run, const End& end, const Bench& b, const 
     o += ", \"bus_errors\": " + std::to_string(b.bus_errors);
     if (b.bus_errors) o += ", \"first_bus_error\": " + json_str(hex64(b.first_bus_error));
     o += ", \"uart\": " + json_str(b.uart);
-    o += ", \"observed\": {";
-    for (size_t i = 0; i < run.observe.size(); i++) {
-        std::string h;
-        for (uint64_t k = 0; k < run.observe[i].size; k++) {
-            char hb[4];
-            snprintf(hb, sizeof hb, "%02x", b.ram[run.observe[i].addr - RAM_BASE + k]);
-            h += hb;
-        }
-        o += (i ? ", " : "") + json_str(hex64(run.observe[i].addr)) + ": " + json_str(h);
-    }
-    o += "}";
+    o += ", \"observed\": " + observed;
     if (!gprs.empty()) o += ", \"gprs\": " + gprs;
     o += ", \"fault\": ";
     if (!fault.on) {
@@ -1186,6 +1446,180 @@ static void diag_diff(Vc906_top* top, const std::vector<uint8_t>& cur, const hfi
     fprintf(stderr, "diff %lld model_bytes %zu elements %d%s | bench%s\n", cycle, bytes, n, names.c_str(), bf.c_str());
 }
 
+// What the slave drives until the next edge, from its queues.
+static void drive(Vc906_top* top, Bench& b) {
+    top->arready = b.rq.size() < AXI_DEPTH;
+    top->awready = b.wq.size() < AXI_DEPTH;
+    top->wready = !b.wq.empty();
+    top->rvalid = !b.rq.empty();
+    if (!b.rq.empty()) {
+        const Burst& cur = b.rq.front();
+        uint32_t line[4];
+        bool ok = read_line(b, beat_addr(cur), line);
+        if (!ok && cur.beat == 0) bus_error(b, beat_addr(cur));
+        for (int i = 0; i < 4; i++) top->rdata[i] = line[i];
+        top->rid = cur.id;
+        top->rlast = cur.beat == cur.len;
+        top->rresp = ok ? 0 : 3;
+    } else {
+        for (int i = 0; i < 4; i++) top->rdata[i] = 0;
+        top->rid = 0;
+        top->rlast = 0;
+        top->rresp = 0;
+    }
+    top->bvalid = !b.bq.empty();
+    top->bid = b.bq.empty() ? 0 : b.bq.front().id;
+    top->bresp = (!b.bq.empty() && b.bq.front().err) ? 3 : 0;
+}
+
+// 0.8.0, the writes pending at the end of a run with the D-cache on: the
+// exit store is strongly ordered but does not wait for older stores to RAM,
+// so one that misses (its line's fill waiting for a dirty victim's
+// write-back) can still be in the store buffer, and that victim in the
+// victim buffer, when the exit store reaches the bus and ends the run.
+// What a load would read is then the end's caches and RAM with those
+// writes on top, in order: the victim buffer's line once it holds all of
+// it and has not written it (VB_BUS_REQ, VB_BUS_WFC; its data is older than
+// any pending store), then the store buffer entries older than the exit
+// store (its entry's age bits, aq_lsu_stb.v:649; every busy entry when the
+// run ended otherwise: a timeout or a trap), oldest first, each its 8-byte
+// word's strobed bytes. Which entries are older is followed over the run
+// (`older`, StbOrder): the entries busy when the exit store entered the
+// buffer, each dropped as it goes idle (an idle entry's clock is gated, so
+// its age bits go stale). A run that ended at the exit store without the
+// testbench seeing it enter (only a run restored from a checkpoint taken in
+// between) applies no entry and counts the busy ones as unordered. Nothing the core does after the end counts: the model is not
+// clocked on. An entry whose data is not ready yet (it waits for a
+// forwarded result, stb_entry_src2_depd) is not applied and is counted as
+// unready.
+static const char* VB = "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_lsu_top.x_aq_lsu_vb.";
+static const uint32_t VB_BUS_REQ = 1, VB_BUS_WFC = 2;  // aq_lsu_vb.v:268-269
+static const uint32_t STB_RDL = 6;                     // aq_lsu_stb_entry.v:331
+
+// Which store buffer entries are older than the exit store, followed after
+// every rising edge: the entries' states, and the address of one that
+// turns busy.
+struct StbOrder {
+    std::vector<Element> state, pa, age;
+    uint32_t prev = 0, older = 0;
+    bool have_exit = false;
+    void start() {
+        for (int e = 0; e < STB_DEPTH; e++)
+            for (auto* v : {&state, &pa, &age}) {
+                const char* n = v == &state ? "stb_cur_state" : v == &pa ? "stb_entry_pa" : "stb_entry_age";
+                v->push_back(Element{std::string(STB) + std::to_string(e) + "." + n});
+                if (!resolve(v->back())) usage_error("no state element " + v->back().name);
+            }
+        // A restored state: an exit store already in the buffer (its age
+        // bits are live while it is busy).
+        prev = busy();
+        for (int e = 0; e < STB_DEPTH; e++)
+            if (((prev >> e) & 1) && is_exit(e)) have_exit = true, older = read_words(age[e])[0] & prev & ~(1u << e);
+    }
+    uint32_t busy() {
+        uint32_t m = 0;
+        for (int e = 0; e < STB_DEPTH; e++) m |= (read_words(state[e])[0] != 0 ? 1u : 0u) << e;
+        return m;
+    }
+    bool is_exit(int e) {
+        std::vector<uint32_t> w = read_words(pa[e]);
+        return ((((uint64_t)w[1] << 32) | w[0]) & ~15ull) == SIFIVE_TEST;
+    }
+    void poll() {
+        uint32_t now = busy(), fresh = now & ~prev;
+        for (int e = 0; e < STB_DEPTH; e++)
+            if (((fresh >> e) & 1) && !have_exit && is_exit(e)) have_exit = true, older = now & ~(1u << e);
+        older &= now;
+        prev = now;
+    }
+    void release() {
+        for (auto* v : {&state, &pa, &age})
+            for (Element& x : *v)
+                if (x.h) vpi_release_handle(x.h), x.h = nullptr;
+    }
+};
+
+struct Pending {
+    std::map<uint64_t, uint8_t> bytes;  // RAM offset -> value, the later write's
+    int stores = 0, unready = 0, unordered = 0;
+    bool victim = false;
+    bool any() const { return stores || unready || unordered || victim; }
+    std::string json() const {
+        return "{\"stores\": " + std::to_string(stores) + ", \"victim\": " + (victim ? "true" : "false") +
+               ", \"unready\": " + std::to_string(unready) + ", \"unordered\": " + std::to_string(unordered) + "}";
+    }
+};
+
+static uint64_t read_u64(const std::string& name) {
+    Element e{name};
+    if (!resolve(e)) usage_error("no state element " + name);
+    std::vector<uint32_t> w = read_words(e);
+    vpi_release_handle(e.h);
+    return ((w.size() > 1 ? (uint64_t)w[1] : 0) << 32) | w[0];
+}
+
+static std::string observed_json(const std::vector<Observe>& observe, const std::vector<uint8_t>& ram,
+                                 const Pending& pend) {
+    return observed_json_impl(observe, ram, pend.bytes);
+}
+
+static Pending pending_writes(uint32_t older, bool unknown) {
+    Pending p;
+    if (!dcache_on()) return p;
+    uint32_t vs = (uint32_t)read_u64(std::string(VB) + "vb_cur_state");
+    if (vs == VB_BUS_REQ || vs == VB_BUS_WFC) {
+        uint64_t a = read_u64(std::string(VB) + "vb_addr") << 6;
+        if (a >= RAM_BASE && a + 64 <= RAM_BASE + RAM_BYTES) {
+            p.victim = true;
+            for (int q = 0; q < 4; q++) {
+                Element e{std::string(VB) + "vb_data" + std::to_string(q)};
+                if (!resolve(e)) usage_error("no state element " + e.name);
+                std::vector<uint32_t> w = read_words(e);
+                vpi_release_handle(e.h);
+                for (int i = 0; i < 16; i++) p.bytes[a - RAM_BASE + 16 * q + i] = (uint8_t)(w[i / 4] >> (8 * (i % 4)));
+            }
+        }
+    }
+    struct Entry {
+        uint32_t state, bytes, age;
+        uint64_t pa, data;
+        bool depd;
+    };
+    std::vector<Entry> en;
+    for (int e = 0; e < STB_DEPTH; e++) {
+        std::string n = std::string(STB) + std::to_string(e) + ".";
+        en.push_back(Entry{(uint32_t)read_u64(n + "stb_cur_state"), (uint32_t)read_u64(n + "stb_entry_bytes_vld"),
+                           (uint32_t)read_u64(n + "stb_entry_age"), read_u64(n + "stb_entry_pa"),
+                           read_u64(n + "stb_entry_data"), (read_u64(n + "stb_entry_src2_depd") & 1) != 0});
+    }
+    std::vector<int> older_entries;
+    for (int e = 0; e < STB_DEPTH; e++) {
+        const Entry& x = en[e];
+        if (x.state == 0 || x.state == STB_RDL || x.state == STB_WRDL) continue;
+        uint64_t a = x.pa & ~7ull;
+        if (a < RAM_BASE || a + 8 > RAM_BASE + RAM_BYTES) continue;
+        if (unknown) p.unordered++;
+        else if ((older >> e) & 1) older_entries.push_back(e);
+    }
+    std::vector<int>& older_v = older_entries;
+    // Oldest first: an entry's age bits are the entries older than it.
+    std::sort(older_v.begin(), older_v.end(), [&](int i, int j) {
+        return __builtin_popcount(en[i].age) < __builtin_popcount(en[j].age);
+    });
+    for (int e : older_v) {
+        const Entry& x = en[e];
+        if (x.depd) {
+            p.unready++;
+            continue;
+        }
+        p.stores++;
+        uint64_t a = (x.pa & ~7ull) - RAM_BASE;
+        for (int i = 0; i < 8; i++)
+            if (x.bytes & (1u << i)) p.bytes[a + i] = (uint8_t)(x.data >> (8 * i));
+    }
+    return p;
+}
+
 // One run on `m`, with the fault resolved on it; its JSON record. From
 // reset, or with --checkpoints from the golden's last checkpoint at or
 // before the fault's cycle (until then the run is the golden). With `out`
@@ -1250,6 +1684,10 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         if (fault.model == BITFLIP && run.ck_end.cycle < max_cycles) compare_left = run.early_stop;
     }
 
+    // 0.8.0: which store buffer entries are older than the exit store.
+    StbOrder order;
+    order.start();
+
     // --sp-min: x2 through the register file; --ram-trace: the first and
     // last cycle each 8-byte RAM word was read, kept per 4 KiB page as the
     // pages are read (a whole 64 MiB array would be 128 MiB of counters).
@@ -1274,19 +1712,52 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
     // --cache-trace: the line state of both L1 caches from reset; a fault
     // in a word of the I-cache's data array: the line it is in.
     std::vector<Cache> caches;
+    // 0.8.0, with --cache-trace: the I-cache's refill reads (the l1i check)
+    // and the core's stores, each store buffer entry as it leaves the
+    // buffer into the cache or onto the bus (aq_lsu_stb_entry.v:455; its
+    // state, address, data and byte strobes before that edge), applied in
+    // order over the RAM at reset (the l1d check of dirty lines).
+    Fetched fetched;
+    std::map<uint64_t, uint8_t> stores;
+    std::vector<std::vector<Element>> stb;
+    struct Pop {
+        uint64_t pa, data;
+        uint32_t bytes;
+    };
+    std::vector<Pop> pops;
     if (run.cache_trace) {
         caches.push_back(icache());
         caches.push_back(dcache());
+        caches[0].fetched = &fetched;
         for (Cache& c : caches) c.start();
+        for (int e = 0; e < STB_DEPTH; e++) {
+            std::vector<Element> el;
+            for (const char* n : STB_VARS) {
+                el.push_back(Element{std::string(STB) + std::to_string(e) + "." + n});
+                if (!resolve(el.back())) usage_error("no store buffer element " + el.back().name + " (a build without its .vlt rule)");
+            }
+            stb.push_back(el);
+        }
     }
+    Mhcr mhcr;
+    uint64_t mhcr_reset = 0, mhcr_now = 0, mhcr_init = 0;
+    int de_seen = 0;  // the DE values seen in the injection window: bit 0 for 0, bit 1 for 1
+    std::string mhcr_changes;
+    if (run.mhcr_trace) mhcr.resolve_all();
+    // A fault in a word of a cache's data array: the line it is in.
     Cache fcache;
-    int fset = -1, fway = -1, fbyte = -1;
+    int fset = -1, fway = -1, fcell = -1;
+    bool fdata = false;
     if (fault.on && !fault.mem && fault.el.name.compare(0, strlen(ICACHE), ICACHE) == 0) {
         fcache = icache();
-        if (!fcache.line_of(fault.el.name, fset, fway, fbyte)) fset = -1;
+        fdata = true;
+    } else if (fault.on && !fault.mem &&
+               fault.el.name.compare(0, strlen(DCACHE) + 27, std::string(DCACHE) + "x_aq_dcache_data_array_bank") == 0) {
+        fcache = dcache();
+        fdata = true;
     }
+    if (fdata && !fcache.line_of(fault.el.name, fset, fway, fcell)) fset = -1;
 
-    uint32_t zero[4] = {0, 0, 0, 0};
     while (cycle < max_cycles) {
         if (recording && rec.due(cycle)) {
             hfim_ckpt::Checkpoint c;
@@ -1402,9 +1873,18 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
                         if (v & (1u << r)) fprintf(stderr, "wb %lld %d %d\n", cycle, r, i);
                 }
         }
+        // The store buffer entries this edge pops (a store into the cache or
+        // onto the bus; not a cache operation, STB_WRDL).
+        pops.clear();
+        for (std::vector<Element>& el : stb) {
+            if (!(read_words(el[0])[0] & 1) || read_words(el[1])[0] == STB_WRDL) continue;
+            std::vector<uint32_t> pa = read_words(el[2]), d = read_words(el[3]);
+            pops.push_back({((uint64_t)pa[1] << 32) | pa[0], ((uint64_t)d[1] << 32) | d[0], read_words(el[4])[0]});
+        }
 
         // The handshakes this rising edge completes: the core's outputs as
-        // they stand before the edge, against what the slave drives.
+        // they stand before the edge, against what the slave drives (and,
+        // for the I-cache's refills, the read data it drives).
         bool ar = top->arvalid && top->arready;
         bool aw = top->awvalid && top->awready;
         bool w = top->wvalid && top->wready;
@@ -1429,6 +1909,8 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         }
         if (w)
             for (int i = 0; i < 4; i++) wdata[i] = top->wdata[i];
+        uint32_t rdata_now[4];
+        for (int i = 0; i < 4; i++) rdata_now[i] = top->rdata[i];
         bool wlast = top->wlast;
         bool retire = top->rst_b && top->retire;
         uint64_t rpc = top->retire_pc;
@@ -1449,17 +1931,32 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         // The fault is written after this edge: an instruction the edge
         // retires precedes it (fault.instret counts it, 0.5.0).
         for (Cache& c : caches) c.poll(cycle);
+        order.poll();
+        for (const Pop& p : pops) {
+            // The entry's 8-byte word, its byte strobes in address order.
+            uint64_t a = p.pa & ~7ull;
+            if (a < RAM_BASE || a + 8 > RAM_BASE + RAM_BYTES) continue;
+            for (int i = 0; i < 8; i++)
+                if (p.bytes & (1u << i)) stores[a - RAM_BASE + i] = (uint8_t)(p.data >> (8 * i));
+        }
         if (fault.on && !fault.mem && cycle >= fault.cycle && (fault.model != BITFLIP || cycle == fault.cycle)) {
             apply(fault, top, b.instret + (retire ? 1 : 0));
             if (fset >= 0 && fault.cache_line.empty()) {
                 // The line's state as the fault finds it (a data word
-                // changes no tag).
+                // changes no tag; 0.8.0, a D-cache word: the bit of its
+                // byte and the line's dirty bit).
                 uint64_t t;
                 bool v = fcache.read(fset, fway, t, true);
-                fault.cache_line = "{\"cache\": \"l1i\", \"set\": " + std::to_string(fset) + ", \"way\": " +
-                                   std::to_string(fway) + ", \"line\": " + std::to_string(fset * fcache.ways + fway) +
-                                   ", \"byte\": " + std::to_string(fbyte) + ", \"valid\": " + (v ? "true" : "false") +
-                                   ", \"tag\": " + json_str(hex64(t)) + "}";
+                int bit = fcell * fcache.word_bits;
+                bool d = fcache.key == "l1d";
+                fault.cache_line = "{\"cache\": " + json_str(fcache.key) + ", \"set\": " + std::to_string(fset) +
+                                   ", \"way\": " + std::to_string(fway) + ", \"line\": " +
+                                   std::to_string(fset * fcache.ways + fway) + ", \"byte\": " + std::to_string(bit / 8) +
+                                   (d ? ", \"bit\": " + std::to_string(bit % 8) : std::string()) +
+                                   ", \"valid\": " + (v ? "true" : "false") + ", \"tag\": " + json_str(hex64(t)) +
+                                   (d ? std::string(", \"dirty\": ") + (fcache.line_dirty(fset, fway) ? "true" : "false")
+                                      : std::string()) +
+                                   "}";
             }
         }
 
@@ -1471,11 +1968,30 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
             }
             if (run.trace_retire) fprintf(stderr, "retire %lld %lld %llx\n", cycle, b.instret, (unsigned long long)rpc);
         }
+        if (run.mhcr_trace) {
+            // MHCR after this edge: before cycle 0 its value at reset.
+            uint64_t v = mhcr.value();
+            if (cycle < 0) mhcr_reset = v;
+            else if (v != mhcr_now) mhcr_changes += (mhcr_changes.empty() ? "[" : ", [") + std::to_string(cycle) + ", " +
+                                                    json_str(hex64(v)) + "]";
+            mhcr_now = v;
+            if (b.fim_init_cycle == cycle) mhcr_init = v;
+            if (cycle >= 0 && (init_addr < 0 || b.fim_init_cycle >= 0)) de_seen |= 1 << ((v >> 1) & 1);
+        }
 
         // The slave's state after the edge.
         bool done = false;
         if (r) {
             Burst& cur = b.rq.front();
+            if (run.cache_trace && cur.id <= 1) {
+                uint64_t a = beat_addr(cur) & ~15ull;
+                if (in_ram(a)) {
+                    std::vector<uint8_t>& f = fetched[a];
+                    f.resize(16);
+                    for (int i = 0; i < 4; i++)
+                        for (int k = 0; k < 4; k++) f[4 * i + k] = (uint8_t)(rdata_now[i] >> (8 * k));
+                }
+            }
             if (run.ram_trace) {
                 // The beat's 16-byte line, driven after the last edge.
                 uint64_t a = beat_addr(cur) & ~15ull;
@@ -1521,28 +2037,7 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         if (done) break;
 
         // What the slave drives until the next edge.
-        top->arready = b.rq.size() < AXI_DEPTH;
-        top->awready = b.wq.size() < AXI_DEPTH;
-        top->wready = !b.wq.empty();
-        top->rvalid = !b.rq.empty();
-        if (!b.rq.empty()) {
-            const Burst& cur = b.rq.front();
-            uint32_t line[4];
-            bool ok = read_line(b, beat_addr(cur), line);
-            if (!ok && cur.beat == 0) bus_error(b, beat_addr(cur));
-            for (int i = 0; i < 4; i++) top->rdata[i] = line[i];
-            top->rid = cur.id;
-            top->rlast = cur.beat == cur.len;
-            top->rresp = ok ? 0 : 3;
-        } else {
-            for (int i = 0; i < 4; i++) top->rdata[i] = zero[i];
-            top->rid = 0;
-            top->rlast = 0;
-            top->rresp = 0;
-        }
-        top->bvalid = !b.bq.empty();
-        top->bid = b.bq.empty() ? 0 : b.bq.front().id;
-        top->bresp = (!b.bq.empty() && b.bq.front().err) ? 3 : 0;
+        drive(top, b);
         // No eval here: the next falling edge's eval settles these inputs.
         cycle++;
     }
@@ -1581,10 +2076,25 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         }
     }
 
+    // `observed`: the end's caches and RAM with the writes pending then on
+    // top (pending_writes); the record says which, when there are any. A
+    // cut run reports the golden's, from the checkpoint file.
+    Pending pend;
+    std::string observed;
+    if (cut >= 0) {
+        observed = run.ck_end_observed;
+    } else {
+        bool exited = end.status == "completed" || end.crash_reason.compare(0, 11, "sifive_test") == 0;
+        uint32_t older = exited ? order.older : order.busy();
+        pend = pending_writes(older, exited && !order.have_exit);
+        observed = observed_json(run.observe, b.ram, pend);
+        if (pend.any()) observed += ", \"observed_pending\": " + pend.json();
+    }
+    order.release();
     if (recording) {
         rec.file.build = hfim_ckpt::build_id();
         rec.file.key = run_key(run.ram, run.entry, run.init_addr, run.observe);
-        rec.file.end = end_bytes(end, bench, last_read, model, last_write);
+        rec.file.end = end_bytes(end, bench, last_read, model, last_write, observed);
         hfim_ckpt::write_output(run.checkpoints_out, rec.file.bytes());
     }
     std::string ck;
@@ -1627,17 +2137,45 @@ static std::string simulate(const Run& run, Fault& fault, Sim& m, GoldenEnd* out
         golden += "]}";
     }
     if (run.cache_trace) {
+        // Every byte the core stored (the pending stores too), read as
+        // `observed` reads it, against the last store to it.
+        for (const auto& pb : pend.bytes) stores[pb.first] = pb.second;
+        std::unique_ptr<Cache> dc;
+        if (dcache_on()) dc = std::make_unique<Cache>(dcache());
+        std::map<uint64_t, int> ways;
+        size_t same = 0;
+        for (const auto& st : stores) {
+            auto it = pend.bytes.find(st.first);
+            uint8_t v = it != pend.bytes.end() ? it->second : view(dc.get(), b.ram, RAM_BASE + st.first, 1, ways)[0];
+            same += v == st.second;
+        }
+        if (dc) dc->release();
+        std::string stored = "{\"bytes\": " + std::to_string(stores.size()) + ", \"equal\": " + std::to_string(same) + "}";
         golden += ", \"cache_trace\": {";
         for (size_t i = 0; i < caches.size(); i++)
-            golden += (i ? ", " : "") + json_str(caches[i].key) + ": " + caches[i].json(b.ram);
+            golden += (i ? ", " : "") + json_str(caches[i].key) + ": " +
+                      caches[i].json(b.ram, run.ram, stores, caches[i].key == "l1d" ? stored : "");
         golden += "}";
     }
+    if (run.mhcr_trace) {
+        auto val = [](uint64_t v) { return json_str(hex64(v)); };
+        bool init_ok = init_addr < 0 || b.fim_init_cycle >= 0;
+        golden += ", \"mhcr\": {\"reset\": " + val(mhcr_reset) + ", \"changes\": [" + mhcr_changes + "]" +
+                  ", \"fim_init\": " + (b.fim_init_cycle >= 0 ? val(mhcr_init) : std::string("null")) +
+                  ", \"end\": " + val(mhcr_now) + ", \"de_window\": " +
+                  (!init_ok || !de_seen ? std::string("null")
+                            : de_seen == 2 ? std::string("\"on\"") : de_seen == 1 ? std::string("\"off\"") : std::string("\"mixed\"")) +
+                  "}";
+        mhcr.release();
+    }
     for (Cache& c : caches) c.release();
+    for (std::vector<Element>& el : stb)
+        for (Element& e : el) vpi_release_handle(e.h);
     fcache.release();
     for (Element& e : ports) vpi_release_handle(e.h);
     for (size_t r = 1; r < gpr.size(); r++)
         if (gpr[r].h) vpi_release_handle(gpr[r].h);
-    return record(run, end, b, fault, gprs, ck, read, equal, golden);
+    return record(run, end, b, fault, gprs, ck, read, equal, golden, observed);
 }
 
 // The golden's end a fault run is compared with: the checkpoint file's
@@ -1653,7 +2191,7 @@ static void golden_end(Run& run) {
         return;
     }
     Run g = run;
-    g.read_trace = g.gprs = g.trace_retire = g.sp_min = g.ram_trace = g.cache_trace = false;
+    g.read_trace = g.gprs = g.trace_retire = g.sp_min = g.ram_trace = g.cache_trace = g.mhcr_trace = false;
     g.diff_names.clear();
     Fault none;
     Sim m;
@@ -1733,6 +2271,7 @@ int main(int argc, char** argv) {
         else if (a == "--sp-min") run.sp_min = true;
         else if (a == "--ram-trace") run.ram_trace = true;
         else if (a == "--cache-trace") run.cache_trace = true;
+        else if (a == "--mhcr-trace") run.mhcr_trace = true;
         else if (a == "--checkpoints-out") run.checkpoints_out = next();
         else if (a == "--checkpoint-count") {
             long long n = atoll(next().c_str());
@@ -1759,6 +2298,8 @@ int main(int argc, char** argv) {
         usage_error("--sp-min and --ram-trace measure a run without a fault from reset (the golden)");
     if (run.cache_trace && (batch_mode || fault.on || !checkpoints.empty()))
         usage_error("--cache-trace measures a run without a fault from reset (the golden)");
+    if (run.mhcr_trace && (batch_mode || fault.on || !checkpoints.empty()))
+        usage_error("--mhcr-trace measures a run without a fault from reset (the golden)");
     if (run.gprs && !checkpoints.empty())
         usage_error("--gprs reads the registers at the end: no --checkpoints (a cut run never gets there)");
 

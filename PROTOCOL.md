@@ -19,7 +19,13 @@ adds faults in the testbench's RAM and the golden's `sp_min` and RAM read
 trace (see [Memory faults](#memory-faults)). 0.7.0 makes openC906's
 memories (its caches, BHT, JTLB) targets, one per memory, a fault naming a
 word, and adds the golden's line trace of its L1 caches (see
-[Caches](#caches-openc906)).
+[Caches](#caches-openc906)). 0.8.0 (openC906 only, the manifest's
+`archs.riscv64.dcache: true` and `archs.riscv64.mhcr_trace: true`) maps the
+devices strongly ordered and not cacheable ([openC906](#openc906)), reads
+`observed` through the D-cache, gives the D-cache's line layout, dirty bits
+and check and the `cache_line` of a D-cache fault, and adds the golden's
+MHCR trace ([D-cache and MHCR](#d-cache-and-mhcr-openc906)); every PicoRV32
+record is the one 0.7.0 prints, byte for byte.
 
 ## Command line
 
@@ -40,11 +46,12 @@ hfim-rtl-picorv32 --list-targets <names file>
 | `--program` | a 32-bit RISC-V ELF (every PT_LOAD segment in RAM, entry 0x0) or a hex file of 32-bit words; `-` reads it from stdin: a line with its size in bytes (decimal), then the bytes |
 | `--max-cycles` | the cycle at which the run stops as `timeout` (default 1000000) |
 | `--init-addr` | the address whose first instruction fetch is reported as `fim_init_cycle` |
-| `--observe` | bytes of RAM read at the end of the run, reported in `observed` |
+| `--observe` | bytes of RAM read at the end of the run, reported in `observed` (openC906, 0.8.0: as a load of the core reads them, through the D-cache) |
 | `--fault` | `TARGET`: a state element (`reg_pc`, `cpuregs[10]`) or, 0.7.0, a word of a memory target (`<memory>[INDEX]`, INDEX from 0 to its depth - 1); `BIT`: inside its width; `CYCLE`: from 0; `MODEL`: `bitflip`, `stuck0`, `stuck1` |
 | `--fault memory:..` | 0.6.0: a fault in the RAM ([Memory faults](#memory-faults)) |
 | `--sp-min`, `--ram-trace` | 0.6.0, a run without a fault: the lowest sp and the RAM words read ([Memory faults](#memory-faults)) |
 | `--cache-trace` | 0.7.0, openC906, a run without a fault: each L1 cache line's valid bit and tag over the run ([Caches](#caches-openc906)) |
+| `--mhcr-trace` | 0.8.0, openC906, a run without a fault: the MHCR the core runs with, at fim_init, at the end and at every change ([D-cache and MHCR](#d-cache-and-mhcr-openc906)) |
 | `--batch` | the faults come on stdin, one per line (no `--fault`) |
 | `--read-trace` | add `read_trace` to the result: the targets the run never reads (0.3.0, the manifest's `read_trace: true`) |
 | `--checkpoints-out` | a run without a fault (the golden) writes its checkpoints there; `-` frames them on stdout (0.4.0) |
@@ -266,10 +273,17 @@ fault and without `--checkpoints` (usage error otherwise; they go with
   `state_equal_at_end` is false). Instruction fetches are reads. For the
   optional never-read pruning of a memory campaign (off by default).
 
-**Caches (openC906).** The template turns on the I-cache and leaves the
-D-cache off (MHCR `0x71`; a fault in the caches themselves is in
-[Caches](#caches-openc906)). Data loads and stores go to the RAM, so a fault
-in a data word acts at the next load of it, as on QEMU. Instruction
+**Caches (openC906).** What reaches the RAM depends on the MHCR the
+program writes (a fault in the caches themselves is in
+[Caches](#caches-openc906)). With the D-cache off (MHCR `0x71`, the C906
+template before 0.5.0) data loads and stores go to the RAM, so a fault in a
+data word acts at the next load of it, as on QEMU. With it on (0.8.0,
+[D-cache and MHCR](#d-cache-and-mhcr-openc906)) a load that hits a valid line
+reads the line, so a fault in a data word acts only when its line is next
+filled from the RAM, and a store stays in its line (write-back) until the
+line is evicted: the RAM word under a dirty line is stale, a fault there is
+overwritten by the write-back or never read, and `observed` reads the
+line. Instruction
 fetches go through the I-cache: a fault in code acts only when its line is
 next filled from the RAM (a read in `ram_trace`), so a fault in a loop the
 I-cache already holds can be masked where QEMU, which models no cache,
@@ -450,14 +464,29 @@ Every option above means the same; what differs:
   the memory map of QEMU virt, so a program linked for the C906 QEMU
   template runs unchanged:
 
-  | Address | What |
-  |---|---|
-  | `0x80000000` to `0x83ffffff` | RAM, 64 MiB |
-  | `0x100000` | exit device (sifive_test), as PicoRV32's |
-  | `0x10000000` | UART, a 16550 subset: bytes written to THR go to `uart`, LSR reads `0x60` |
+  | Address | What | Attributes (sysmap, 0.8.0) |
+  |---|---|---|
+  | `0x80000000` to `0x83ffffff` | RAM, 64 MiB | cacheable, bufferable (upstream's) |
+  | `0x100000` | exit device (sifive_test), as PicoRV32's | strong order, not cacheable |
+  | `0x10000000` | UART, a 16550 subset: bytes written to THR go to `uart`, LSR reads `0x60` | strong order, not cacheable |
 
   Any other address is answered with DECERR (read or write) and counted in
-  `bus_errors`; the core raises an access fault for it.
+  `bus_errors`; the core raises an access fault for it. The attributes are
+  the C906's system map (`mmu/rtl/sysmap.h`, a synthesis-time table; in
+  M-mode with the MMU off it alone decides, `aq_mmu_ptw.v:719-720`).
+  Upstream maps everything below `0x8FFFF000` cacheable, the devices
+  included; 0.8.0 patches it (`designs/c906/patches/0002-sysmap-devices-strong-order.patch`,
+  NOTICE.md): physical `0x0` to `0x7fffffff` strong order, not cacheable,
+  not bufferable (flags `10011`, as upstream's region 1), and from
+  `0x80000000` up upstream's map unchanged. So with the D-cache on, a store
+  to the exit device or the UART goes to the bus, never into a line, and a
+  read of the UART is one beat, never a line fill. It does not wait for
+  older stores to RAM: one that misses and waits for its line's fill can
+  still be in the store buffer when the exit store ends the run (`observed`
+  lays it on, [D-cache and MHCR](#d-cache-and-mhcr-openc906)). The patch changes the
+  timing of the device accesses with the D-cache off too: every openC906
+  record of 0.8.0 can differ from 0.7.0's in `cycles` (and what follows
+  from it), e.g. `tests/sum_riscv64.elf` ends at 1699 instead of 1702.
 - A run ends as `crash` at the first exception the core takes (the retire
   unit's `rtu_yy_xx_expt_vld`, brought out by the wrapper): a bare-metal
   program has no handler. `crash_reason` is `trap: <cause> (mcause <n>)`,
@@ -548,7 +577,8 @@ target's (`<memory>[INDEX]`). Lines are numbered `set * ways + way`:
 | geometry | 256 sets, 2 ways, 64-byte lines | 64 sets, 8 ways, 64-byte lines |
 | data (`family`) | 16 RAMs of 2048 x 8 bits (`cache_l1i`) | 256 RAMs of 1024 x 1 bit (`cache_l1d`) |
 | valid bit and tag | `aq_f_spsram_256x59`: `ram2.mem[set]` way 0, `ram1.mem[set]` way 1; bit 28 valid, bits 27:0 the tag (address bits 39:12) | `x_aq_dcache_tag_array_bank<0,1>` ways 0-3, 4-7, each two `aq_f_spsram_64x58` of 58 one-bit RAMs: per way 29 bits, the tag then the valid bit |
-| line layout | given (below) | not given (the template keeps the D-cache off) |
+| line layout | given (below) | given, 0.8.0 ([D-cache and MHCR](#d-cache-and-mhcr-openc906)) |
+| dirty bits | none (read only) | `x_aq_dcache_dirty_array`, 8 one-bit RAMs of 128 words, 0.8.0 |
 
 **The golden's line trace.** `--cache-trace` on a run without a fault and
 without `--checkpoints` (usage error otherwise) adds, after `ram_trace`:
@@ -556,10 +586,14 @@ without `--checkpoints` (usage error otherwise) adds, after `ram_trace`:
 ```json
 "cache_trace": {"l1i": {"sets": 256, "ways": 2, "line_bytes": 64, "tag_low_bit": 12,
                         "initial": [], "events": [[1097, 0, 1, "0x80000"], [1135, 2, 1, "0x80000"]],
-                        "layout": {"set_shift": 3, "memories": [..16 names..], "ways": [[[0, 1], ..], [..]]},
-                        "check": {"valid": 3, "equal": 3}},
-                "l1d": {"sets": 64, "ways": 8, .., "events": [], "layout": null, "check": null}}
+                        "layout": {"set_shift": 3, "word_bits": 8, "memories": [..16 names..], "ways": [[[0, 1], ..], [..]]},
+                        "dirty": null, "dirty_events": [], "check": {"valid": 3, "equal": 3}},
+                "l1d": {"sets": 64, "ways": 8, .., "layout": {..}, "dirty": {..}, "dirty_events": [..], "check": {..}}}
 ```
+
+(0.8.0 adds `word_bits` to `layout`, `dirty` and `dirty_events` to both
+caches, `null` and `[]` on the I-cache, and gives the D-cache's layout and
+check: [D-cache and MHCR](#d-cache-and-mhcr-openc906).)
 
 `initial` holds the lines valid before the first cycle, `[line, 1, tag]`
 (none: the arrays start at zero); `events` every change of a line after a
@@ -575,9 +609,20 @@ order as `[memory, low]`: byte `b` of line (set, way) is the word
 `aq_ifu_icache_data_array`: four 32-bit SRAMs, each of four byte RAMs,
 whose index ends in a bit that picks the way). The tag gives the address,
 `tag << tag_low_bit | (set * line_bytes) mod 2^tag_low_bit`, and `check`
-reads every line valid at the end against the RAM at its address (`equal`
-of `valid`: the layout's proof; code the program never overwrites is
-always equal). `null` without a layout.
+reads every line valid at the end against the bytes it should hold
+(`equal` of `valid`: the layout's proof). `null` without a layout. 0.7.0
+compared an I-cache line with the RAM at its address at the end; 0.8.0
+compares it with the 64 bytes its last fill read from the bus (the R beats
+of AXI ID 0, the I-cache's refills, and of ID 1, its prefetches of the next
+line with MHINT.IPLD set, `aq_ifu_icache.v:1362`: a prefetch is decided on
+a miss before its request and then writes every beat into the array,
+`:1163`), exactly what the line was written with. The D-cache's prefetches
+(MHINT.DPLD, `aq_lsu_pfb`) fill through the line fill buffer like any
+refill, so its layout, dirty bits and check hold for them unchanged. The I-cache and the D-cache are not coherent on
+this core: with the D-cache on, a line of code that shares bytes with data
+the program writes can be filled while the data is still dirty in the
+D-cache, and the RAM at the end then differs from the line in bytes the
+I-cache never executes.
 
 **A fault in a cache word.** A fault in a word of the I-cache's data array
 adds `"cache_line"` to its record, after `instret`: the line it is in and
@@ -596,6 +641,203 @@ from the cache, [Memory faults](#memory-faults)); at 1100, before the fill,
 the refill overwrites it and the run is the golden's (`state_equal_at_end`
 true). The core uses a data word only on a hit of its line, so a fault in a
 line that is not valid is overwritten by the line's next fill or never
-read, and one in the D-cache's data array (off in the template) is never
-read. Checkpoints and early
+read, and one in the D-cache's data array with the D-cache off is never
+read. A fault in a word of the D-cache's data array has its `cache_line`
+from 0.8.0 ([D-cache and MHCR](#d-cache-and-mhcr-openc906)). Checkpoints and early
 stop hold the memories as every other variable of the model.
+
+## D-cache and MHCR (openC906)
+
+0.8.0, the manifest's `archs.riscv64.dcache: true` (everything below but the
+MHCR trace) and `archs.riscv64.mhcr_trace: true` (`--mhcr-trace`). A core
+that does not read them never passes `--mhcr-trace` and reads the rest as
+0.7.0's fields (it ignores the keys it does not know). PicoRV32 has no cache
+and no MHCR: none of this applies to it.
+
+The D-cache is on when the program sets MHCR.DE. Its write policy is fixed:
+MHCR.WB is the constant 1 in this RTL (`cp0/rtl/aq_cp0_ext_csr.v:694`,
+`assign wb = 1'b1`), so there is no write-through: a store that hits a line
+writes the line and marks it dirty, and the RAM gets it only when the line
+is evicted (a write-back burst). MHCR.WA (write-allocate) decides whether a
+store miss fills the line (WA 1) or goes to the bus (WA 0). The natural
+configuration, the one boot firmware of real C906 parts writes, is
+`0x7F` (IE, DE, WA, WB, RS, BPE, BTB; it reads back `0x17F`, WBR being the
+constant 1).
+
+**MHCR trace.** `--mhcr-trace`, on a run without a fault and without
+`--checkpoints` (usage error otherwise; it goes with `--cache-trace`,
+`--ram-trace`, `--sp-min`, `--read-trace` and `--checkpoints-out`), adds,
+after `cache_trace`:
+
+```json
+"mhcr": {"reset": "0x108", "changes": [[1084, "0x17f"]], "fim_init": "0x17f",
+         "end": "0x17f", "de_window": "on"}
+```
+
+(`tests/c906/sum_mhcr7f.elf`: the startup's `csrs mhcr, 0x7f` takes effect
+at cycle 1084, fim_init is at 1150. The same program with `0x71` reads
+`0x179` and `"de_window": "off"`.)
+
+The value is MHCR as the core reads it (`mhcr_value`,
+`aq_cp0_ext_csr.v:724`), built from its flip-flops in `targets.json`,
+`x_cpu_top.x_aq_top_0.x_aq_core.x_aq_cp0_top.x_aq_cp0_regs.x_aq_cp0_ext_csr.`
+`ie` (bit 0), `de` (1), `wa` (2), `rse` (4), `bpe` (5) and `btbe` (6), and
+its constants: WB (bit 3) and WBR (bit 8) 1, IBPE (bit 7) 0, the rest 0. It
+is read after every rising edge (a fault at cycle `N` runs with the value
+after the edge of `N`). `reset` is the value before cycle 0 (`0x108`: every
+flop resets to 0); `changes` every change, `[cycle, value]`, the value from
+the rising edge of `cycle` on; `fim_init` the value at `fim_init_cycle`
+(`null` when `--init-addr` is not given or never reached); `end` the value
+at the run's end; `de_window` whether the D-cache was on over the
+injection window, from `fim_init_cycle` (cycle 0 without `--init-addr`) to
+the end: `"on"` (DE 1 at every cycle), `"off"` (DE 0 at every cycle) or
+`"mixed"`, `null` when `--init-addr` is given and never reached. A core
+judges from it whether a campaign's D-cache is on, instead of assuming the
+template's start.S.
+
+**Reading the result through the D-cache.** The `observed` bytes are what a
+load of the core would read at the end of the run, once the core's pending
+writes are done:
+
+- *Pending writes*, with the D-cache on (DE 1 at the end). The exit store
+  is strongly ordered but does not wait for older stores to RAM: a store
+  that misses (with write-allocate it waits for its line's fill, which
+  may wait for a dirty victim's write-back) can still be in the store
+  buffer, and the victim in the victim buffer, when the exit store's beat
+  ends the run. So `observed` is the end's caches and RAM (as below) with
+  the writes pending at the end laid on top, in order, and nothing the
+  core does after the end (the model is not clocked past it; a store
+  younger than the exit store never counts):
+  1. the victim buffer's line, when it holds all of it and has not written
+     it (`x_aq_lsu_vb.vb_cur_state` `VB_BUS_REQ` or `VB_BUS_WFC`;
+     `vb_addr`, `vb_data0` to `vb_data3`);
+  2. the store buffer entries (`x_aq_lsu_stb.x_aq_lsu_stb_entry_<0-3>`)
+     still busy with a store to the RAM that are older than the exit store,
+     oldest first (`stb_entry_age`), each its 8-byte word's strobed bytes
+     (`stb_entry_pa`, `stb_entry_data`, `stb_entry_bytes_vld`). The
+     testbench follows the order over the run: the entries busy when the
+     exit store entered the buffer, each dropped as it goes idle (an idle
+     entry's age bits go stale: its clock is gated). A run that ended
+     otherwise (timeout, trap) takes every busy store entry.
+
+  An entry whose data is not ready (`stb_entry_src2_depd`, it waits for a
+  forwarded result) is not applied. With the D-cache off nothing is
+  applied: `observed` is the RAM at the end, as 0.7.0 reads it (0.8.0's
+  sysmap makes the exit store strongly ordered, so a program that stores
+  after it, `tests/c906/postexit.c`, ends earlier than on 0.7.0, before
+  those stores reach the RAM). A record with anything pending says so,
+  after `observed`:
+
+  ```json
+  "observed_pending": {"stores": 1, "victim": false, "unready": 0, "unordered": 0}
+  ```
+
+  `stores` and `victim` the writes applied, `unready` the entries not
+  applied for want of data, `unordered` the busy entries not applied
+  because the exit store entered the buffer before the run's first
+  testbench cycle (a run restored from a checkpoint taken in between) so
+  their order to it is unknown. Absent: nothing pending, `observed` is the
+  end's caches and RAM. Every other field is the end's. Measured:
+  `tests/c906/evict_mhcr7f.elf` has its last store pending at the end
+  (`"stores": 1`, observed); stopped by timeouts during its write-backs
+  (`--max-cycles` 24320 to 24456), the victim buffer's line pending
+  (`"victim": true`) and every stored byte equal; `postexit` gives
+  0x600d, not the 0xbad stored after the exit; the other test programs
+  have nothing pending.
+- *The lookup*, as the RTL's (`aq_lsu_dc.v`): when DE is 1 at the end, the
+  load looks up the four ways of the group its address bit 12 picks
+  (`:1213`; in M-mode the virtual index is the physical address, so a
+  line of a group always has that bit) and ORs the data of every way of
+  that group whose valid bit is set and whose tag is the address bits
+  39:12 (`:1936-1939`). With no hit there and one in the other group (an
+  alias, `:1220-1224`, which only a fault in a tag makes in M-mode) the
+  line is moved: the refill takes the alias line's data from the victim
+  buffer (`aq_lsu_vb.v`, `VB_ALIAS_REQ`/`VB_ALIAS_WFC`), so the byte is the
+  OR of the other group's hits. Otherwise, and for every byte when DE is 0
+  at the end, it comes from the RAM. Measured against the RTL's own loads
+  (written to the UART) after a tag fault: `tests/c906/alias.c` (an alias
+  hit: the moved line's byte) and `alias2.c` (both groups hit: the own
+  group's).
+
+A program needs no cache clean before `fim_exit`, and with the D-cache off
+`observed` is the RAM as before. The same holds for every record: a fault
+run, a run cut by early stop (the golden's end: the golden's model and
+testbench state at its end: the golden's `observed` and `observed_pending`,
+which the checkpoint file holds) and the golden. `state_equal_at_end` and early stop compare the whole state, the
+cache arrays included, as before; the RAM trace counts the `--observe`
+words as read at the end, as before. There is no `mmio_result` on openC906.
+
+**The D-cache's line layout.** `cache_trace.l1d` has, from 0.8.0, the
+fields the I-cache has, with the same meaning, and two more:
+
+```json
+"l1d": {"sets": 64, "ways": 8, "line_bytes": 64, "tag_low_bit": 12, "initial": [],
+        "events": [[1129, 72, 1, "0x80000"], [1160, 73, 1, "0x80004"], ..],
+        "layout": {"set_shift": 3, "word_bits": 1, "memories": [..256 names..],
+                   "ways": [[[0, 0], [1, 0], ..512 words..], ..8 ways..]},
+        "dirty": {"set_shift": 0, "memories": [..4 names..], "ways": [[0, 0], .., [3, 64], ..]},
+        "dirty_events": [[1130, 72, 1], [1163, 73, 1]],
+        "check": {"valid": 4, "clean": 2, "dirty": 2, "equal": 4,
+                  "stored": {"bytes": 20, "equal": 20}}}
+```
+
+(`tests/c906/sum_mhcr7f.elf`. Measured on the package's test programs with
+MHCR `0x7f`: every check all equal, `mmult` 49 lines, all dirty, 3,084 stored
+bytes; `ways`, ten lines 4 KiB apart written with 8-, 4-, 2- and 1-byte
+stores, 512 lines in all 8 ways, 505 dirty, two evictions, 41,004 stored
+bytes; with `0x71` no line and every stored byte equal in the RAM.)
+
+- `layout.ways[w]` lists the words that hold line (set, w), in the order
+  of the line's bits: bit 0 of byte 0 first, `8 * line_bytes / word_bits`
+  entries, each `[memory, low]`: the word `memories[memory][set << set_shift | low]`.
+  `word_bits` is a word's width: 8 on the I-cache (one entry a byte), 1 on
+  the D-cache (one entry a bit: 512 a line). 0.7.0's I-cache layout is
+  this one without `word_bits`.
+- D-cache data (`aq_dcache_top`, `aq_lsu_lfb.v:1088-1108`,
+  `aq_lsu_arb.v:661-664`): four banks
+  `x_aq_dcache_data_array_bank<k>.x_aq_spsram_1024x64.x_aq_f_spsram_1024x64.RAM_DIN_VEC[n].ram_instance.mem`,
+  each 64 one-bit RAMs (`n` the bit of an 8-byte word) of 1024 words. Way `w`
+  is `f = w % 4` of tag bank `t = w / 4` (ways 0-3, 4-7, as the tags); byte
+  `8d + i` of the line's 16-byte quarter `q` (address bits 5:4, `d` bit 3)
+  is in bank `2 * (f / 2) + (d xor f % 2)`, bits `8i` to `8i + 7`, at word
+  `t << 9 | set << 3 | q << 1 | d` (`low = t << 9 | q << 1 | d`).
+- `dirty`: the line's dirty bit, `[memory, low]` per way, the word
+  `memories[memory][set << set_shift | low]`
+  (`x_aq_dcache_dirty_array.x_aq_spsram_128x8.x_aq_f_spsram_128x8.RAM_DIN_VEC[n].ram_instance.mem`:
+  `n` = `f`, bit `f` of word `t << 6 | set`, `aq_lsu_lfb.v:1084-1087`; bits
+  4 to 7 are the set's replacement pointer). `null` on the I-cache.
+- `dirty_events`: every change of a line's dirty bit after a rising edge,
+  `[cycle, line, dirty]` (a store that hits a clean line sets it; a fill
+  or a write-back clears it); a line is dirty at cycle `N` when its last
+  dirty event at or before `N` has dirty 1 (none: clean). `[]` on the
+  I-cache.
+- `check`: every line valid at the end, `clean` and `dirty` of `valid`, against
+  what it should hold: a clean line the RAM at its address, a dirty line
+  the stores of the core, that is the RAM at reset with every store the
+  core's store buffer completed applied in order (an entry leaving the
+  buffer into the cache or onto the bus, `aq_lsu_stb_entry.v:455`, with its
+  address, data and byte strobes), never the bus's write-backs. `equal`
+  counts the lines that hold exactly that, all 64 bytes. `stored` is the
+  proof of the reading above: every RAM byte the core stored, read at the
+  end as `observed` reads it (`bytes`), against the last store to it
+  (`equal`), the pending stores counted.
+
+**A fault in a D-cache data word.** Its record has `cache_line`, as an
+I-cache word's, after `instret`, with the bit of the byte the word holds and
+the line's dirty bit when the fault is first written:
+
+```json
+"cache_line": {"cache": "l1d", "set": 9, "way": 0, "line": 72, "byte": 16, "bit": 4,
+               "valid": true, "tag": "0x80000", "dirty": true}
+```
+
+Measured on `tests/c906/sum_mhcr7f.elf`: `result` (`0x80000250`) is byte 16 of
+line 72, so bit 4 of its low byte is
+`x_aq_dcache_data_array_bank0...RAM_DIN_VEC[4].ram_instance.mem[74]`. Flipped
+at 1485, after the store of `result` (the line dirty since the startup's
+zeroing of .bss, 1130), `observed` is `0x8b` (sdc) though the RAM never
+held 155; at 1300 the store overwrites it, at 1100 (the line not yet valid)
+the fill does; the same flip in the RAM word at 1485 is never read.
+
+An I-cache word's `cache_line` is 0.7.0's (no `bit`, no `dirty`). A fault in
+a tag or dirty word has none.

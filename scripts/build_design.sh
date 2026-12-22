@@ -95,6 +95,9 @@ done >> "$W/targets.vlt"
 for v in dp_gpr_fp_src0_reg dp_gpr_fp_src1_reg dp_gpr_fp_src2_reg vpu_vidu_fp_wb_vld vpu_vidu_fp_wb_reg; do
     echo "public_flat_rd -module \"aq_vidu_vid_gpr_fp\" -var \"$v\""
 done >> "$W/targets.vlt"
+# The store buffer entries' pop strobe (0.8.0): the core's stores, as
+# --cache-trace checks the D-cache's dirty lines against them.
+echo 'public_flat_rd -module "aq_lsu_stb_entry" -var "stb_entry_pop_vld_x"' >> "$W/targets.vlt"
 # shellcheck disable=SC2086
 "$VERILATOR" --cc --exe --build -j "$JOBS" -O3 --vpi --savable --x-assign fast --x-initial fast \
     -MAKEFLAGS OPT_FAST=-O2 $warn --top-module c906_top -Mdir "$W/obj" \

@@ -4,15 +4,20 @@
 root): the read trace, state_equal_at_end, fault.instret and the
 propagation of a written flop (0.5.0); memory faults, sp_min, the RAM read
 trace and the target list's kind and arch_reg (0.6.0); openC906's memories as
-targets, a fault in a cache word and the golden's cache trace (0.7.0). HFIM's own tests (tests/test_rtl_*.py
-in hfim) cover the rest of the contract.
+targets, a fault in a cache word and the golden's cache trace (0.7.0); the
+D-cache on: the result read through it, its layout, dirty bits and check, a
+fault in its data and early stop, and the MHCR trace (0.8.0). HFIM's own tests
+(tests/test_rtl_*.py in hfim) cover the rest of the contract.
 
     HFIM_SIM_RTL=<prefix> python3 -m pytest tests
 
 `sum.hex` is the PicoRV32 program of the README (741 cycles, a0 the
 accumulator); `sum_riscv32.elf` is HFIM's `sum` for PicoRV32 (851 cycles,
 `result` at 0x2e4); `sum_riscv64.elf` is HFIM's `sum` built for the openC906
-design (1702 cycles, a3 = x13 the accumulator, `result` at 0x80000250).
+design (1699 cycles from 0.8.0, 1702 before the sysmap patch; a3 = x13 the
+accumulator, `result` at 0x80000250). `c906/` holds sum, uart, mmult and ways
+built with MHCR 0x71 (D-cache off) and 0x7f (on), their sources and
+build.sh.
 """
 import json
 import os
@@ -377,8 +382,9 @@ def test_c906_a_word_of_a_memory_is_a_fault_target():
 def test_c906_cache_trace_follows_every_line_and_checks_the_layout():
     """--cache-trace: the three I-cache lines sum fills (the loop's line at
     0x80000040 valid from 1135, after its refill read at 1132), each equal
-    to the RAM at the end; the D-cache (off) fills none. The rest of the
-    record is the plain golden's."""
+    to the bytes its fill read; the D-cache (off) fills none (0.8.0: its
+    layout and dirty bits are given all the same). The rest of the record is
+    the plain golden's."""
     g = rec(C906, "--cache-trace")
     ic, dc = g["cache_trace"]["l1i"], g["cache_trace"]["l1d"]
     assert (ic["sets"], ic["ways"], ic["line_bytes"], ic["tag_low_bit"]) == (256, 2, 64, 12)
@@ -386,7 +392,10 @@ def test_c906_cache_trace_follows_every_line_and_checks_the_layout():
                                                     [1675, 4, 1, "0x80000"]]
     assert ic["check"] == {"valid": 3, "equal": 3}
     assert len(ic["layout"]["memories"]) == 16 and [len(w) for w in ic["layout"]["ways"]] == [64, 64]
-    assert (dc["sets"], dc["ways"], dc["events"], dc["layout"], dc["check"]) == (64, 8, [], None, None)
+    assert (ic["layout"]["word_bits"], ic["dirty"], ic["dirty_events"]) == (8, None, [])
+    assert (dc["sets"], dc["ways"], dc["events"], dc["dirty_events"]) == (64, 8, [], [])
+    assert dc["check"] == {"valid": 0, "clean": 0, "dirty": 0, "equal": 0, "stored": dc["check"]["stored"]}
+    assert dc["check"]["stored"]["bytes"] == dc["check"]["stored"]["equal"] > 0
     assert {k: v for k, v in g.items() if k != "cache_trace"} == rec(C906)
     for opt in (["--fault", IDATA.format(0, 0) + "[11]:2:1300:bitflip"], ["--batch"]):
         p = subprocess.run(C906 + ["--cache-trace"] + opt, input="", capture_output=True, text=True)
@@ -423,3 +432,310 @@ def test_c906_cache_faults_are_the_same_in_every_mode(tmp_path):
     strip = lambda s: re.sub(r', "checkpoint": \{[^}]*\}', "", s)  # noqa: E731
     for extra in ([], ["--early-stop", "16"]):
         assert [strip(s) for s in batch(C906, faults, "--checkpoints", str(ck), *extra)] == alone
+
+
+# -- 0.8.0: the D-cache on, the MHCR trace -------------------------------------
+# tests/c906: <program>_mhcr<71|7f>.elf (tests/c906/build.sh), fim_init at
+# 0x8000003c in all of them.
+
+PROGS = HERE / "c906"
+N = 16
+_A = [i + j + 1 for i in range(N) for j in range(N)]
+_B = [2 if i == j else (i * 3 + j) % 7 for i in range(N) for j in range(N)]
+MMULT = b"".join(sum(_A[i * N + k] * _B[k * N + j] for k in range(N)).to_bytes(4, "little")
+                 for i in range(N) for j in range(N)).hex()
+
+
+def ways_line(k):
+    """Line k of ways.c's buf, as the program writes it."""
+    b = bytearray(64)
+    b[0:8] = ((0x0807060504030201 * (k + 1)) % 2 ** 64).to_bytes(8, "little")
+    b[8:16] = (0x1110f0e0d0c0b0a0 + k).to_bytes(8, "little")
+    for i in range(16, 32, 4):
+        b[i:i + 4] = (0xa0b0c0d0 + 16 * k + i).to_bytes(4, "little")
+    for i in range(32, 48, 2):
+        b[i:i + 2] = ((0x5a00 + 8 * k + i) & 0xffff).to_bytes(2, "little")
+    for i in range(48, 64):
+        b[i] = (k * 64 + i) & 0xff
+    return bytes(b)
+
+
+WAYS_SUM = sum(sum(ways_line(k)) for k in range(10))
+# program: (result address, bytes, expected, extra 64-byte --observe, UART)
+EXPECT = {"sum": ("0x80000250", 4, (155).to_bytes(4, "little").hex(), {}, ""),
+          "uart": ("0x80000218", 4, (55).to_bytes(4, "little").hex(), {},
+                   "G0 uart line 0123456789 abcdefghijklmnopqrstuvwxyz END\n"),
+          "mmult": ("0x80000a80", 1024, MMULT, {}, ""),
+          "ways": ("0x8000b000", 4, WAYS_SUM.to_bytes(4, "little").hex(),
+                   {hex(0x80001000 + 4096 * k): ways_line(k).hex() for k in range(10)}, "")}
+
+
+def prog(name, mhcr):
+    addr, size, _, extra, _ = EXPECT[name]
+    cmd = [str(Path(PREFIX) / "bin" / "hfim-rtl-c906"), "--program", str(PROGS / f"{name}_mhcr{mhcr}.elf"),
+           "--max-cycles", "3000000", "--init-addr", "0x8000003c", "--observe", f"{addr}:{size}"]
+    for a in extra:
+        cmd += ["--observe", f"{a}:64"]
+    return cmd
+
+
+@pytest.mark.parametrize("mhcr", ["71", "7f"])
+@pytest.mark.parametrize("name", ["sum", "uart", "mmult", "ways"])
+def test_c906_the_result_is_read_through_the_dcache_and_every_line_checks(name, mhcr):
+    """With the D-cache off or on (write-back, write-allocate) the program's
+    result is the one it computed, read as a load reads it (the dirty lines
+    never reach the RAM before the exit); the UART gets every byte (the
+    devices are strong order, not cacheable); every valid line of both
+    caches holds what it should (l1i: its fill; l1d: clean the RAM, dirty
+    the core's stores), and every stored byte reads back as stored. MHCR is
+    0x179 or 0x17f (WB and WBR the constant 1) from the startup's write on,
+    over the whole window."""
+    addr, size, want, extra, uart = EXPECT[name]
+    g = rec(prog(name, mhcr), "--cache-trace", "--mhcr-trace")
+    assert (g["status"], g["exit_code"], g["uart"], g["bus_errors"]) == ("completed", 0, uart, 0)
+    assert g["observed"] == {addr: want, **extra}
+    ic, dc = g["cache_trace"]["l1i"], g["cache_trace"]["l1d"]
+    assert ic["check"]["valid"] == ic["check"]["equal"] > 0
+    chk = dc["check"]
+    assert chk["valid"] == chk["equal"] == chk["clean"] + chk["dirty"]
+    assert chk["stored"]["bytes"] == chk["stored"]["equal"] > 0
+    m = g["mhcr"]
+    value = "0x17f" if mhcr == "7f" else "0x179"
+    assert (m["reset"], [v for c, v in m["changes"]], m["fim_init"], m["end"]) == ("0x108", [value], value, value)
+    assert m["changes"][0][0] < g["fim_init_cycle"]
+    assert m["de_window"] == ("on" if mhcr == "7f" else "off")
+    if mhcr == "71":
+        assert chk["valid"] == 0 and dc["events"] == []
+    else:
+        assert chk["valid"] > 0 and chk["dirty"] > 0
+    # The traces add fields only.
+    plain = rec(prog(name, mhcr))
+    assert {k: v for k, v in g.items() if k not in ("cache_trace", "mhcr")} == plain
+
+
+def test_c906_the_dcache_layout_holds_in_all_eight_ways():
+    """ways.c: ten lines of one set 4 KiB apart, written with 8-, 4-, 2- and
+    1-byte stores. Address bit 12 picks the 4-way group, so five lines go to
+    each group: every way fills, one line a group is evicted (written back),
+    and each line reads back as written (test above). The layout: 512
+    one-bit words a line, each word of the 256 RAMs in exactly one (line,
+    bit); the dirty bit of way w is bit w % 4 of word (w / 4) << 6 | set."""
+    g = rec(prog("ways", "7f"), "--cache-trace")
+    dc = g["cache_trace"]["l1d"]
+    lay = dc["layout"]
+    assert (lay["set_shift"], lay["word_bits"], len(lay["memories"])) == (3, 1, 256)
+    assert [len(w) for w in lay["ways"]] == [512] * 8
+    words = {(m, (s << lay["set_shift"]) | low) for s in range(64) for w in lay["ways"] for m, low in w}
+    assert len(words) == 256 * 1024
+    assert dc["dirty"]["ways"] == [[w % 4, (w // 4) << 6] for w in range(8)]
+    assert len(dc["dirty"]["memories"]) == 4
+    assert {line % 8 for c, line, v, t in dc["events"] if v} == set(range(8))
+    # Each way's lines have address bit 12 = way / 4 (the group).
+    assert all((int(t, 16) & 1) == (line % 8) // 4 for c, line, v, t in dc["events"] if v)
+    assert g["axi_beats"]["w"] > 0  # the write-backs of the evicted lines
+    chk = dc["check"]
+    assert chk["valid"] == chk["equal"] and chk["dirty"] > 0 and chk["clean"] > 0
+
+
+DCACHE = "x_cpu_top.x_aq_top_0.x_aq_core.x_aq_lsu_top.x_aq_dcache_top."
+DWORD = DCACHE + "x_aq_dcache_data_array_bank{}.x_aq_spsram_1024x64.x_aq_f_spsram_1024x64.RAM_DIN_VEC[{}]" \
+    ".ram_instance.mem[{}]"
+
+
+def test_c906_a_flip_in_a_dirty_dcache_line_reaches_the_result():
+    """sum with the D-cache on: `result` (0x80000250) is byte 16 of line 72
+    (set 9, way 0, tag 0x80000), so bit 4 of its low byte is bank 0, bit 4,
+    word 9 << 3 | 1 << 1 = 74. The line is filled and dirtied by the
+    startup's zeroing of .bss (cycle 1129); `result` is stored near the end.
+    Flipped after the store the result is 0x8b (sdc) although the RAM never
+    held it; flipped before, the store overwrites it; before the fill, the
+    fill does. The record names the line, the bit and the dirty bit."""
+    word = DWORD.format(0, 4, 74)
+    out = {c: rec(prog("sum", "7f"), "--fault", f"{word}:0:{c}:bitflip") for c in (1100, 1300, 1485)}
+    assert {c: (r["observed"]["0x80000250"], r["fault"]["state_equal_at_end"]) for c, r in out.items()} == \
+        {1100: ("9b000000", True), 1300: ("9b000000", True), 1485: ("8b000000", False)}
+    line = {"cache": "l1d", "set": 9, "way": 0, "line": 72, "byte": 16, "bit": 4, "valid": True,
+            "tag": "0x80000", "dirty": True}
+    assert out[1485]["fault"]["cache_line"] == line == out[1300]["fault"]["cache_line"]
+    assert out[1100]["fault"]["cache_line"]["valid"] is False
+    # The same flip in the RAM word under the dirty line is never read.
+    ram = rec(prog("sum", "7f"), "--fault", "memory:0x80000250:4:4:1485:bitflip")
+    assert ram["observed"]["0x80000250"] == "9b000000"
+
+
+@pytest.mark.parametrize("name", ["sum", "ways"])
+def test_c906_early_stop_is_the_run_to_the_end_with_the_dcache_on(name, tmp_path):
+    """Batch and one-fault, from reset and from checkpoints, with and without
+    early stop: the same record but the checkpoint field, with the D-cache
+    on (registers, D-cache data words, a dirty bit, RAM words); some are cut
+    and report the golden's result, read through the golden's cache."""
+    cmd = prog(name, "7f")
+    ck = tmp_path / "ck"
+    run(cmd, "--checkpoints-out", str(ck))
+    g = rec(cmd)
+    end = g["cycles"]
+    dirty = DCACHE + "x_aq_dcache_dirty_array.x_aq_spsram_128x8.x_aq_f_spsram_128x8.RAM_DIN_VEC[0]" \
+        ".ram_instance.mem[9]"
+    faults = [f"{GPR.format(r)}:{b}:{c}:bitflip" for r in (8, 13, 15) for b in (0, 3)
+              for c in (end // 2, end - 200)]
+    faults += [DWORD.format(0, 4, 74) + f":0:{c}:bitflip" for c in (end // 2, end - 5)]
+    faults += [DWORD.format(k, n, w) + f":0:{end - 100}:bitflip" for k, n, w in ((1, 9, 75), (2, 0, 74), (3, 63, 600))]
+    faults += [f"{dirty}:0:{end - 50}:bitflip", f"memory:0x80000250:4:4:{end // 2}:bitflip",
+               f"{DWORD.format(0, 4, 74)}:0:{end - 300}:stuck1"]
+    alone = [run(cmd, "--fault", f)[0] for f in faults]
+    assert batch(cmd, faults) == alone
+    strip = lambda s: re.sub(r', "checkpoint": \{[^}]*\}', "", s)  # noqa: E731
+    for extra in ([], ["--early-stop", "16"]):
+        assert [strip(s) for s in batch(cmd, faults, "--checkpoints", str(ck), *extra)] == alone
+    cut = [json.loads(s) for s in batch(cmd, faults, "--checkpoints", str(ck), "--early-stop", "16")]
+    cuts = [r for r in cut if r["checkpoint"]["cut"] is not None]
+    assert cuts and all(r["observed"] == g["observed"] for r in cuts)
+
+
+def test_c906_mhcr_trace_is_for_the_golden():
+    for opt in (["--fault", f"{GPR.format(13)}:4:1300:bitflip"], ["--batch"]):
+        p = subprocess.run(prog("sum", "7f") + ["--mhcr-trace"] + opt, input="", capture_output=True, text=True)
+        assert p.returncode == 2 and "--mhcr-trace" in p.stderr
+
+
+def test_c906_the_sysmap_patch_moves_only_the_device_access():
+    """The devices are strong order and not cacheable (designs/c906/patches/0002):
+    sum_riscv64.elf, D-cache off, ends at 1699 (1702 with upstream's map),
+    with the same result."""
+    g = rec(C906)
+    assert (g["cycles"], g["observed"]) == (1699, {"0x80000250": "9b000000"})
+
+
+
+def test_c906_a_store_still_in_the_store_buffer_at_the_end_is_observed(tmp_path):
+    """evict.c: the last of eight stores misses in a D-cache full of dirty
+    lines and waits for a victim's write-back and its fill; the strongly
+    ordered exit store reaches the bus first and ends the run. `observed`
+    lays the writes pending at the end (that store, older than the exit
+    store) over the end's caches and RAM: every store is there, the record
+    says so (`observed_pending`) and the stored check counts it. With the
+    D-cache off nothing is applied. A fault run is judged the same way, and
+    a cut one reports the golden's."""
+    obs = [(0x80001000 + 4096 * k, 8) for k in range(8)]
+    want = {hex(a): (0x1111111111111111 * (k + 1)).to_bytes(8, "little").hex() for k, (a, n) in enumerate(obs)}
+    for mhcr in ("7f", "71"):
+        cmd = [str(Path(PREFIX) / "bin" / "hfim-rtl-c906"), "--program", str(PROGS / f"evict_mhcr{mhcr}.elf"),
+               "--max-cycles", "300000", "--init-addr", "0x8000003c"]
+        for a, n in obs:
+            cmd += ["--observe", f"{hex(a)}:{n}"]
+        g = rec(cmd, "--cache-trace")
+        assert (g["status"], g["exit_code"], g["observed"]) == ("completed", 0, want)
+        chk = g["cache_trace"]["l1d"]["check"]
+        assert chk["stored"]["bytes"] == chk["stored"]["equal"] and chk["valid"] == chk["equal"]
+        pend = g.get("observed_pending")
+        assert pend == ({"stores": 1, "victim": False, "unready": 0, "unordered": 0} if mhcr == "7f" else None)
+        assert {k: v for k, v in g.items() if k != "cache_trace"} == rec(cmd)
+    cmd7 = cmd[:2] + [str(PROGS / "evict_mhcr7f.elf")] + cmd[3:]
+    g = rec(cmd7)
+    end = g["cycles"]
+    ck = tmp_path / "ck"
+    run(cmd7, "--checkpoints-out", str(ck))
+    faults = [f"{GPR.format(r)}:{b}:{c}:bitflip" for r in (8, 14, 15) for b in (0, 60) for c in (end - 400, end - 30)]
+    faults += [f"{GPR.format(r)}:3:{end - 2000}:bitflip" for r in (20, 27)]  # cut (x20, x27 unread)
+    faults += [f"memory:0x80008000:8:3:{end - 10}:bitflip", f"memory:0x80001000:8:1:{end - 200}:bitflip",
+               DWORD.format(0, 0, 512) + f":0:{end - 50}:bitflip", f"{GPR.format(15)}:2:{end - 300}:stuck1"]
+    alone = [run(cmd7, "--fault", f)[0] for f in faults]
+    assert batch(cmd7, faults) == alone
+    strip = lambda s: re.sub(r', "checkpoint": \{[^}]*\}', "", s)  # noqa: E731
+    for extra in ([], ["--early-stop", "16"]):
+        assert [strip(s) for s in batch(cmd7, faults, "--checkpoints", str(ck), *extra)] == alone
+    cut = [json.loads(s) for s in batch(cmd7, faults, "--checkpoints", str(ck), "--early-stop", "16")]
+    assert any(r["checkpoint"]["cut"] is not None and r["observed"] == want for r in cut)
+
+
+TAG0 = DCACHE + "x_aq_dcache_tag_array_bank0.x_aq_spsram_64x58_bank0.x_aq_f_spsram_64x58.RAM_DIN_VEC[0]" \
+    ".ram_instance.mem[0]"
+
+
+@pytest.mark.parametrize("name, loads", [("alias", "Z\x00"), ("alias2", "\x00\x00")])
+def test_c906_observed_reads_as_the_rtl_loads_after_a_tag_fault(name, loads):
+    """alias.c and alias2.c: A = 0x80100010 is line 0 (set 0, way 0, group 0).
+    Bit 0 of its tag flipped at 2000 makes the line answer X = A + 0x1000,
+    whose group (address bit 12) is the other one. The program then loads X
+    and A and writes both to the UART: what the RTL's loads return. alias:
+    X has no line of its own, an alias hit, the line moves (X = 0x5a, A =
+    0). alias2: X's own line is valid in group 1 (it was loaded), so the
+    load takes it (X = 0, not the alias's 0x5a). `observed` at a timeout
+    just before the loads predicts both."""
+    cmd = [str(Path(PREFIX) / "bin" / "hfim-rtl-c906"), "--program", str(PROGS / f"{name}_mhcr7f.elf"),
+           "--init-addr", "0x8000003c", "--observe", "0x80100010:1", "--observe", "0x80101010:1",
+           "--fault", f"{TAG0}:0:2000:bitflip"]
+    full = rec(cmd, "--max-cycles", "100000")
+    before = rec(cmd, "--max-cycles", "2240")
+    assert (full["status"], full["uart"], before["status"]) == ("completed", loads, "timeout")
+    x, a = (format(ord(c), "02x") for c in loads)
+    assert before["observed"] == {"0x80100010": a, "0x80101010": x}
+
+
+
+def c906_cmd(name, *observe, cycles=300000):
+    cmd = [str(Path(PREFIX) / "bin" / "hfim-rtl-c906"), "--program", str(PROGS / name), "--max-cycles", str(cycles),
+           "--init-addr", "0x8000003c"]
+    for a, n in observe:
+        cmd += ["--observe", f"{hex(a)}:{n}"]
+    return cmd
+
+
+@pytest.mark.parametrize("mhcr", ["71", "7f"])
+def test_c906_observed_holds_nothing_stored_after_the_exit(mhcr):
+    """postexit.c: result = 0x600d, the exit store, then result = 0xbad and
+    16 words of `other`, as a fault that skips fim_exit's loop would run.
+    The run ends at the exit store's write beat; the younger stores (0xbad
+    is still in the store buffer then) are not applied: `observed` is
+    0x600d and `other` untouched, with the D-cache on or off. With it off
+    `observed` is the RAM at the end (no pending write is ever applied)."""
+    g = rec(c906_cmd(f"postexit_mhcr{mhcr}.elf", (0x80000220, 4), (0x800001e0, 64)), "--cache-trace")
+    assert g["status"] == "completed"
+    assert g["observed"] == {"0x80000220": (0x600d).to_bytes(4, "little").hex(), "0x800001e0": "00" * 64}
+    assert "observed_pending" not in g
+
+
+def test_c906_a_timeout_reads_observed_at_its_cycle():
+    """hang.c counts `result` forever: a run cut by --max-cycles reads it at
+    that cycle (nothing clocked past it), and its stored check (the stores
+    the core completed, and those pending then) is all equal."""
+    for mhcr in ("71", "7f"):
+        for n in (3000, 3001, 3002):
+            g = rec(c906_cmd(f"hang_mhcr{mhcr}.elf", (0x800001b0, 8), cycles=n), "--cache-trace")
+            chk = g["cache_trace"]["l1d"]["check"]
+            assert (g["status"], g["cycles"]) == ("timeout", n)
+            assert chk["stored"]["bytes"] == chk["stored"]["equal"]
+
+
+def test_c906_a_pending_victim_is_observed():
+    """evict.c stopped by a timeout while a dirty victim waits in the victim
+    buffer to be written back (its line already out of the cache): its 64
+    bytes are what a load reads; every stored byte reads back as stored."""
+    seen = 0
+    for n in (24320, 24344, 24380, 24428, 24452):
+        g = rec(c906_cmd("evict_mhcr7f.elf", cycles=n), "--cache-trace")
+        chk = g["cache_trace"]["l1d"]["check"]
+        assert chk["stored"]["bytes"] == chk["stored"]["equal"] and chk["valid"] == chk["equal"]
+        seen += g["observed_pending"]["victim"]
+    assert seen >= 4
+
+
+@pytest.mark.parametrize("name, result", [("mmult", 0x80000a88), ("ways", 0x8000b000)])
+def test_c906_the_checks_hold_with_the_boot_firmwares_mhint(name, result):
+    """MHCR 0x7f with MHINT 0x610c, as Sophgo's FSBL and T-Head's smart_run
+    write it: I-cache prefetch (IPLD) on, so the I-cache also fills lines
+    with AXI ID 1 (aq_ifu_icache.v:1362); D-cache prefetch (DPLD) and AMR,
+    whose fills go through the line fill buffer as any refill. Every I-cache
+    line equals its last fill (refill or prefetch), every D-cache line and
+    stored byte checks, and the result is the expected one."""
+    _, size, want, extra, _ = EXPECT[name]
+    cmd = [str(Path(PREFIX) / "bin" / "hfim-rtl-c906"), "--program", str(PROGS / f"{name}_mhcr7f_mhint610c.elf"),
+           "--max-cycles", "3000000", "--init-addr", "0x80000046", "--observe", f"{hex(result)}:{size}"]
+    for a in extra:
+        cmd += ["--observe", f"{a}:64"]
+    g = rec(cmd, "--cache-trace", "--mhcr-trace")
+    assert (g["status"], g["exit_code"], g["mhcr"]["de_window"]) == ("completed", 0, "on")
+    assert g["observed"] == {hex(result): want, **extra}
+    ic, dc = g["cache_trace"]["l1i"]["check"], g["cache_trace"]["l1d"]["check"]
+    assert ic["valid"] == ic["equal"] > 6  # more lines than without prefetch (6 on mmult)
+    assert dc["valid"] == dc["equal"] and dc["stored"]["bytes"] == dc["stored"]["equal"]

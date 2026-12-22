@@ -10,6 +10,7 @@
 # sha256 17546bb16ec1466a6b969995391bcf117e96ad197baf2a96f28428c24c938612 designs/c906/c906.f
 # sha256 20aa9652fbc46f10eedae0be748d727c597539116af1cffe07174d0316486372 designs/c906/c906_top.sv
 # sha256 0544a406aab04062728a7b6ae5e8cb2ec2ddf277760fc7571fdc5f4fa881eabf designs/c906/patches/0001-tdt_dm-sbaddr1-one-assignment-kind.patch
+# sha256 d85ccb5ba1dc99ae112f883690913bd4994b898324a68389449fca3bb01ff1c3 designs/c906/patches/0002-sysmap-devices-strong-order.patch
 # sha256 b7333b3dab885c18e750100a78f68093346c240c86c06edaf2ef54fa281625c9 scripts/dead_elements_c906.ys
 # sha256 0b9751bd419b105d7f4ce80acdcb31e525e87c4e47db0e9752d86b68b4d96e54 designs/c906/exclude.txt
 # <name> <width> <dead bits>
