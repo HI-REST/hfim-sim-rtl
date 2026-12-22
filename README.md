@@ -1,9 +1,10 @@
 # hfim-sim-rtl
 
-HFIM's RTL simulator package: a CPU design verilated with Verilator and HFIM's
-testbench, which injects one fault into a state element of the design (a
-flip-flop or a register-file word) or into the testbench's RAM at a clock
-cycle. It is the package of
+HFIM's RTL simulator package: two CPU designs, PicoRV32 and openC906,
+verilated with Verilator, and HFIM's testbench for each, which injects one
+fault at a clock cycle into a state element of the design (a flip-flop or a
+register-file word), a word of one of openC906's memories (its L1 caches
+among them, 0.7.0) or the testbench's RAM. It is the package of
 HFIM's [RTL backend](https://github.com/HI-REST/hfim/blob/main/docs/backends/rtl.md).
 
 | | |
@@ -12,7 +13,7 @@ HFIM's [RTL backend](https://github.com/HI-REST/hfim/blob/main/docs/backends/rtl
 | | [openC906](https://github.com/T-Head-Semi/openc906) at `b0c06eb1f8b3bae663bd8b87eac89ff48e68a57f`, default configuration (RV64GC, FPU, 32 KiB I$ and D$, Sv39), `designs/c906/openc906/` (Apache-2.0): `archs.riscv64`, board `hfim-rtl-c906` (0.4.0) |
 | Verilator | 5.030, image `verilator/verilator@sha256:f95cdc070ef5de2f6b0feb913dc4b708a140baa8b582cbc2654f2251938d2a1f` |
 | Forms | docker: image `hfim-sim-rtl:<version>`; native: Verilator built from source and the testbench, under `$HFIM_SIM_RTL` |
-| Testbench contract | protocol 1, [PROTOCOL.md](PROTOCOL.md); `--batch` runs many faults in one process; `--checkpoints` starts a fault from the golden's checkpoints (0.4.0); every fault record says whether the run's state at its end is the golden's, `fault.state_equal_at_end` (0.5.0); memory faults, `memory:ADDR:SIZE:BITS:CYCLE:MODEL`, and the golden's `sp_min` and RAM read trace (0.6.0); openC906's memories as targets, one per memory with its family, and the golden's line trace of the L1 caches, `--cache-trace` (0.7.0); openC906's D-cache on: devices strong order and not cacheable, the result read through the D-cache, its line layout, dirty bits and check, and the golden's MHCR, `--mhcr-trace` (0.8.0) |
+| Testbench contract | protocol 1, [PROTOCOL.md](PROTOCOL.md); `--batch` runs many faults in one process; `--checkpoints` starts a fault from the golden's checkpoints (0.4.0); every fault record says whether the run's state at its end is the golden's, `fault.state_equal_at_end` (0.5.0); memory faults, `memory:ADDR:SIZE:BITS:CYCLE:MODEL`, and the golden's `sp_min` and RAM read trace (0.6.0); openC906's memories as targets, one per memory with its family, and the golden's line trace of the L1 caches, `--cache-trace` (0.7.0) |
 
 ## Install
 
@@ -22,16 +23,15 @@ From the directory that holds this checkout:
 hfim sim install rtl --path hfim-sim-rtl
 ```
 
-It runs `build.sh` (a `docker build`: 88.2 s for 0.8.0, one build, 8 jobs,
-the host at load 5 to 9 in the minutes after; most of it is openC906) and registers the manifest. To build the image alone, run
+It runs `build.sh` (a `docker build`, about three minutes with 8 jobs and no
+Docker cache, 0.4.1, local: most of it is openC906) and registers the manifest. To build the image alone, run
 `./build.sh` here.
 
 With `HFIM_RUNTIME=native` (a Server account sets it) the same command builds
 the native form instead: `install.sh` clones Verilator 5.030 (the release in
-the image), builds it into `<prefix>/verilator` and the testbenches with it: 89.5 s
-for both designs with 8 jobs once Verilator is built (0.8.0, one build, the
-host at load 1.4 to 3.7; 103 s for 0.7.0: PicoRV32 16 s, openC906 85 s),
-plus Verilator itself. It needs no root, only git, g++, make, autoconf, flex,
+the image), builds it into `<prefix>/verilator` and the testbenches with it, with 8 jobs
+once Verilator is built: PicoRV32 16 s (0.4.0), openC906 105 s (0.6.0 and
+0.7.0); local, plus Verilator itself (about 70 s, local). It needs no root, only git, g++, make, autoconf, flex,
 bison, perl, patch and python3. `hfim` chooses the prefix
 (`$HFIM_HOME/sim/hfim-sim-rtl/<version>`, or the server's simulator root) and
 writes it into the registered manifest. By hand:
@@ -110,17 +110,16 @@ before every build; `scripts/openc906_check.sh` compares them with a clone of
 the pinned commit). They are vendored, not fetched, for both forms: 6.3 MB
 against the 68 MB upstream repository, the image builds with no network
 (like PicoRV32), the native form needs no extra download, and a release
-clone (`hfim sim install`, a tag clone without submodules) has them. Two
-patches (`designs/c906/patches/`) are applied to a scratch copy: the one
-Verilator needs, and (0.8.0) the system map's device region (below);
-`NOTICE.md` says what each changes.
+clone (`hfim sim install`, a tag clone without submodules) has them. The
+one patch Verilator needs (`designs/c906/patches/`) is applied to a scratch
+copy; `NOTICE.md` says what it changes.
 
 `designs/c906/c906_top.sv` ties the core as openC906's own `smart_run` does
 (debug ports idle, no interrupt source) and brings out the AXI port, the
 retire port and the exception strobe; the testbench is the AXI slave, with
 the QEMU virt map (PROTOCOL.md, openC906). Only the state elements are
 public (a generated `.vlt`, not `--public-flat-rw`), which is 4x faster
-(G0: 8 s instead of 34 s for the `mmult` golden). The targets are the
+(G0: 8 s instead of 34 s for the `mmult` golden, one run each, local). The targets are the
 flip-flops and, from 0.7.0, the memories: the cache, BHT and JTLB arrays
 and a few register arrays (585,566 of the core's 615,694 state bits), one
 target per memory (`"kind": "memory"`, its width, depth and family from
@@ -129,7 +128,7 @@ word was 71 MB. Making them public costs neither build time nor speed
 (measured against 0.6.0 below). A flop campaign's `all` stays the
 flip-flops; the caches are drawn by HFIM's `fault: cache_l1i` and
 `cache_l1d` (PROTOCOL.md, Caches). `scripts/dead_elements.sh c906`
-finds the dead targets with Yosys (about one minute), as for PicoRV32.
+finds the dead targets with Yosys, as for PicoRV32.
 
 ## Try the testbench
 
@@ -137,9 +136,9 @@ From the directory that holds this checkout (the image is built), the standalone
 of `tests/` sums 32 words and writes the result to the testbench's MMIO word:
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.7.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --program /p/sum.hex
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.7.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --program /p/sum.hex --max-cycles 7410 --fault 'cpuregs[10]:4:300:bitflip'
 ```
 
@@ -153,7 +152,7 @@ PROTOCOL.md). HFIM runs one such process per worker:
 
 ```sh
 printf 'cpuregs[10]:4:300:bitflip\nreg_next_pc:31:300:bitflip\n' | \
-    docker run -i --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 \
+    docker run -i --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.7.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --batch --program /p/sum.hex --max-cycles 7410
 ```
 
@@ -168,7 +167,7 @@ state is the golden's again at one of the next `M` checkpoints stops there
 with the golden's end, the record the run to the end prints (PROTOCOL.md):
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 sh -c '
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.7.0 sh -c '
     b=/opt/hfim-rtl/bin/hfim-rtl-picorv32
     $b --program /p/sum.hex --checkpoints-out /tmp/ck > /dev/null
     $b --program /p/sum.hex --max-cycles 7410 --fault "decoded_imm:7:300:bitflip" \
@@ -202,7 +201,7 @@ end. The record reports the address and the access before and after
 (PROTOCOL.md, Memory faults):
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.7.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --program /p/sum_riscv32.elf --max-cycles 8510 \
     --init-addr 0x30 --observe 0x2e4:4 --fault memory:0x264:4:4:63:bitflip
 ```
@@ -212,10 +211,9 @@ loop read it: 155 + 16) and `"before": "0x3", "after": "0x13"`.
 `--sp-min` and `--ram-trace` on the golden give the lowest sp from fim_init
 on (`section: .stack-live`) and the first and last read of every RAM word.
 
-The caches of openC906, with the D-cache off (MHCR `0x71`, as
-`tests/sum_riscv64.elf` and the C906 template before 0.5.0): a data word is
-read from the RAM at every load, so a fault in it acts as on QEMU (with the
-D-cache on, below, only at its line's next fill). Code is fetched through the I-cache, so a fault in an
+The caches of openC906 (the template turns the I-cache on, the D-cache
+off): a data word is read from the RAM at every load, so a fault in it acts
+as on QEMU. Code is fetched through the I-cache, so a fault in an
 instruction whose line the I-cache already holds acts only if the line is
 filled again; QEMU, with no cache model, executes the faulty instruction.
 Measured on `tests/sum_riscv64.elf` (`--ram-trace` shows the line
@@ -242,7 +240,7 @@ line's bytes in the data array, checked at the end against the RAM
 `x_aq_spsram_2048x32_0.x_aq_f_spsram_2048x32.ram0.mem`):
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.7.0 \
     /opt/hfim-rtl/bin/hfim-rtl-c906 --program /p/sum_riscv64.elf --max-cycles 17020 \
     --init-addr 0x80000070 --observe 0x80000250:4 \
     --fault x_cpu_top.x_aq_top_0.x_aq_core.x_aq_ifu_top.x_aq_ifu_icache.x_aq_ifu_icache_data_array.x_aq_spsram_2048x32_0.x_aq_f_spsram_2048x32.ram0.mem[11]:2:1300:bitflip
@@ -253,69 +251,9 @@ gives `"observed": {"0x80000250": "55020080"}` (sdc) with `"before": "0xb5",
 1300 is masked; at cycle 1100, before the line is filled, the refill
 overwrites it (masked, the golden's state). HFIM draws these faults with
 `fault: cache_l1i` and `cache_l1d`, over every line or over the lines the
-golden's trace says are valid (`cache_lines`).
-
-## The D-cache on (openC906)
-
-0.8.0 (the manifest's `archs.riscv64.dcache` and `mhcr_trace`; PROTOCOL.md,
-D-cache and MHCR). A real C906 boots with MHCR `0x7f` (I-cache, D-cache,
-write-allocate, write-back, return stack, branch predictor, BTB: the Sophgo
-CV180x FSBL, Bouffalo's BL808 startup and T-Head's own `smart_run` all write
-it); the program's start.S decides, the testbench follows. In this RTL the
-D-cache is always write-back (MHCR.WB is the constant 1): a store stays in
-its line until the line is evicted, so at the end the RAM does not hold the
-result. Three things make that run measurable as it is, with no cache clean
-in the program:
-
-- the system map: upstream's makes the devices (exit `0x100000`, UART
-  `0x10000000`) cacheable; `designs/c906/patches/0002` makes everything
-  below `0x80000000` strong order and not cacheable, as an SoC does
-  (NOTICE.md). With the D-cache off it changes only the timing of device
-  accesses (`tests/sum_riscv64.elf` 1702 to 1699 cycles, the same result);
-- `observed` is what a load would read at the end, looked up as the RTL
-  does (the 4-way group address bit 12 picks, the hits ORed, an alias
-  moved): a byte whose line is valid in the D-cache comes from the line
-  (dirty or clean), else from the RAM, also for a run early stop cuts (the
-  golden's model at its end). A store still in the store buffer when the
-  exit store ends the run (a miss waiting for a fill behind a victim's
-  write-back: `tests/c906/evict.c`) is laid on top, with a victim line
-  not yet written back, and nothing younger than the exit store
-  (`tests/c906/postexit.c`); the record says so in `observed_pending`;
-- the golden's `--cache-trace` gives the D-cache's layout (each bit of a line
-  in its 256 one-bit RAMs, the dirty bits) and checks it: a clean line
-  against the RAM, a dirty one against the core's stores (the store
-  buffer's entries as they leave it), every stored byte read back as
-  `observed` reads it; and `--mhcr-trace` gives MHCR at fim_init, at the
-  end and at each change, and whether DE was on over the window, so HFIM
-  says whether a campaign's D-cache is on from the run, not from the
-  template.
-
-`tests/c906/` has `sum`, `uart`, `mmult`, `ways` (ten lines of one set, five
-in each 4-way group: all 8 ways and two evictions), `evict`, `alias`,
-`alias2`, `postexit` and `hang` built with MHCR `0x71` and `0x7f`
-(`tests/c906/build.sh <hfim-sdk>`): with both, the result is the expected
-one, the UART whole and every check all equal (`ways` with `0x7f`: 512
-lines, 505 dirty, 41,004 stored bytes). A flip in the dirty line that holds
-`sum`'s `result`, after the store, is an sdc that the RAM never held:
-
-```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 \
-    /opt/hfim-rtl/bin/hfim-rtl-c906 --program /p/c906/sum_mhcr7f.elf --max-cycles 20000 \
-    --init-addr 0x8000003c --observe 0x80000250:4 \
-    --fault 'x_cpu_top.x_aq_top_0.x_aq_core.x_aq_lsu_top.x_aq_dcache_top.x_aq_dcache_data_array_bank0.x_aq_spsram_1024x64.x_aq_f_spsram_1024x64.RAM_DIN_VEC[4].ram_instance.mem[74]:0:1485:bitflip'
-```
-
-gives `"observed": {"0x80000250": "8b000000"}` and `"cache_line": {"cache":
-"l1d", "set": 9, "way": 0, "line": 72, "byte": 16, "bit": 4, "valid": true,
-"tag": "0x80000", "dirty": true}`.
-
-Measured with 0.8.0 (benchmark `tests/c906/mmult`, one testbench run,
-`--observe` of `result`, the host at load 7 to 9 of 64 cores): the D-cache
-on takes 79,987 cycles against 108,322 off (26% fewer, 98% fewer AXI read
-beats), native mean 4.80 s median 4.80 s (5 runs) against mean 6.05 s
-median 6.02 s; docker mean 5.61 s median 5.71 s (3 runs) against mean
-7.36 s median 7.27 s (alternated runs). Reading `observed` through the cache
-costs nothing measurable; `--cache-trace` and `--mhcr-trace` added 0.3 s (one run).
+golden's trace says are valid (`cache_lines`). The template keeps the
+D-cache off: no D-cache line is ever valid, and its trace has no line
+layout.
 
 ## Layout
 
@@ -325,7 +263,7 @@ costs nothing measurable; `--cache-trace` and `--mhcr-trace` added 0.3 s (one ru
 | `Dockerfile`, `build.sh` | the image |
 | `install.sh` | the native form |
 | `designs/picorv32/` | the design, its licence, the target exclusions, the dead targets (`dead.txt`), the GPR names (`arch_regs.txt`) and the testbench's view of the core for Yosys (`tb_env.v`) |
-| `designs/c906/` | openC906 (vendored), its file list, the wrapper `c906_top.sv`, the patches, the exclusions, the dead targets, the GPR names (`arch_regs.txt`) and the family of each memory (`memories.txt`) |
+| `designs/c906/` | openC906 (vendored), its file list, the wrapper `c906_top.sv`, the patch, the exclusions, the dead targets, the GPR names (`arch_regs.txt`) and the family of each memory (`memories.txt`) |
 | `tb/tb_picorv32.cpp`, `tb/tb_c906.cpp`, `tb/checkpoint.h` | the testbenches, and their checkpoints |
 | `scripts/` | the build both forms share, the target enumeration and the dead-target generation (`dead_elements.sh`) |
-| `tests/` | a standalone program for a quick check, `sum_riscv32.elf` and `sum_riscv64.elf` (HFIM's `sum` for PicoRV32 and openC906), `c906/` (sum, uart, mmult and ways with the D-cache off and on, their sources and `build.sh`) and `test_testbench.py`, the testbenches' own checks (`HFIM_SIM_RTL=<prefix> python3 -m pytest tests`) |
+| `tests/` | a standalone program for a quick check, `sum_riscv32.elf` and `sum_riscv64.elf` (HFIM's `sum` for PicoRV32 and openC906) and `test_testbench.py`, the testbenches' own checks (`HFIM_SIM_RTL=<prefix> python3 -m pytest tests`) |
