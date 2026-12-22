@@ -29,9 +29,9 @@ Docker cache, 0.4.1, local: most of it is openC906) and registers the manifest. 
 
 With `HFIM_RUNTIME=native` (a Server account sets it) the same command builds
 the native form instead: `install.sh` clones Verilator 5.030 (the release in
-the image), builds it into `<prefix>/verilator` and the testbenches with it: 103 s
-with 8 jobs once Verilator is built (PicoRV32 16 s, openC906 85 s; 0.4.0,
-local), plus Verilator itself (about 70 s, local). It needs no root, only git, g++, make, autoconf, flex,
+the image), builds it into `<prefix>/verilator` and the testbenches with it, with 8 jobs
+once Verilator is built: PicoRV32 16 s (0.4.0), openC906 105 s (0.6.0 and
+0.7.0); local, plus Verilator itself (about 70 s, local). It needs no root, only git, g++, make, autoconf, flex,
 bison, perl, patch and python3. `hfim` chooses the prefix
 (`$HFIM_HOME/sim/hfim-sim-rtl/<version>`, or the server's simulator root) and
 writes it into the registered manifest. By hand:
