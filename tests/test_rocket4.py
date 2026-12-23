@@ -12,7 +12,8 @@ while a run may end.
 `rocket4/zephyr_pi.elf` is the PolarFire Zephyr template's zephyr_pi
 (d97489a, source unchanged) built for rocket4 with rocket4/zephyr/ (its
 devicetree overlay and conf); its golden takes about 2 minutes, and the
-tests that run it are marked `zephyr` (`-m "not zephyr"` leaves them out).
+tests that run it are marked `zephyr`, and evict.elf's sweep of about 1800
+runs is marked `slow` (`-m "not zephyr and not slow"` leaves them out).
 """
 import json
 import os
@@ -325,6 +326,7 @@ EV = R4 / "evict.elf"
 LINE_A = nm(EV, "line")
 
 
+@pytest.mark.slow
 def test_a_line_on_its_way_to_the_dram_is_read_right_or_flagged():
     args = ["--program", EV, "--observe", f"{hex(LINE_A)}:8"]
     start = run(args + ["--max-cycles", 300000, "--arrival-addr", hex(nm(EV, "evicting"))])["arrivals"][0][0]

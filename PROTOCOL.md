@@ -1031,9 +1031,7 @@ the DRAM and no cache holds it Dirty: for a write-back until the core gets
 its ReleaseAck (`release_ack_wait`, the line `release_ack_addr`; the hub
 acknowledges once the DRAM has the put), for a probe's answer while a hub
 tracker is busy with the line. Then the DRAM may be stale, and when such a
-line holds an observed byte the record says so after `observed` (0.9.0,
-corrected after review: the first commit of this section missed the
-write-back after its meta write and skipped the releasing core's line):
+line holds an observed byte the record says so after `observed` (0.9.0):
 
 ```json
 "observed_pending": {"stores": 1, "releases": 0}
