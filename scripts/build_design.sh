@@ -11,9 +11,12 @@
 #   <prefix>/bin/hfim-rtl-c906               the openC906 testbench
 #   <prefix>/share/c906/targets.json         its fault targets
 #   <prefix>/share/c906/SHA256SUMS           their hash, the file list's and the patches'
+#   <prefix>/bin/hfim-rtl-rocket4            the rocket4 testbench (0.9.0)
+#   <prefix>/share/rocket4/targets.json      its fault targets (4 x 31 integer registers)
+#   <prefix>/share/rocket4/SHA256SUMS        their hash and the generated Verilog's
 #
 # Usage: scripts/build_design.sh <verilator> <prefix> <scratch dir> [design...]
-#        (designs: picorv32 c906; default both)
+#        (designs: picorv32 c906 rocket4; default all three)
 #
 # The C906's memories (the cache data and tag arrays, the branch history
 # table, the JTLB, a few register arrays) are targets from 0.7.0, one entry
@@ -23,7 +26,7 @@ set -euo pipefail
 VERILATOR=$1 PREFIX=$2 WORK=$3
 shift 3
 DESIGNS=("$@")
-[ ${#DESIGNS[@]} -gt 0 ] || DESIGNS=(picorv32 c906)
+[ ${#DESIGNS[@]} -gt 0 ] || DESIGNS=(picorv32 c906 rocket4)
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 JOBS="${HFIM_RTL_JOBS:-4}"
@@ -123,10 +126,35 @@ cp designs/c906/patches/*.patch "$share/"
 rm -rf "$W"
 }
 
+rocket4() {
+local W="$WORK/rocket4" V="$ROOT/designs/rocket4/verilog" share="$PREFIX/share/rocket4"
+rm -rf "$W" && mkdir -p "$W" "$PREFIX/bin" "$share"
+# The generated Verilog is Rocket Chip's, file for file (designs/rocket4/generate.sh).
+(cd "$V" && sha256sum --quiet -c ../verilog.sha256) || {
+    echo "designs/rocket4/verilog differs from designs/rocket4/verilog.sha256" >&2; exit 1; }
+sed 's|^\./||; s|^|'"$V"'/|' "$V/filelist.f" > "$W/files.f"
+# As the study's build: SYNTHESIS (no simulation-only prints and asserts),
+# PRINTF_COND=0, the same -O3 / x-assign / x-initial / OPT_FAST as openC906's;
+# rocket4.vlt makes public only what the testbench reads and writes.
+"$VERILATOR" --cc --exe --build -j "$JOBS" -O3 --savable --x-assign fast --x-initial fast --no-timing \
+    -Wno-fatal -Wno-WIDTH -Wno-UNOPTTHREADS -Wno-STMTDLY -Wno-LATCH \
+    --top-module TestHarness -Mdir "$W/obj" +define+SYNTHESIS '+define+PRINTF_COND=0' \
+    --output-split 20000 --output-split-cfuncs 20000 -MAKEFLAGS OPT_FAST=-O2 \
+    "$ROOT/designs/rocket4/rocket4.vlt" -f "$W/files.f" \
+    "$ROOT/tb/tb_rocket4.cpp" -o hfim-rtl-rocket4
+cp "$W/obj/hfim-rtl-rocket4" "$PREFIX/bin/"
+"$PREFIX/bin/hfim-rtl-rocket4" --list-targets > "$share/targets.json"
+cp designs/rocket4/LICENSE.SiFive designs/rocket4/LICENSE.Berkeley designs/rocket4/LICENSE.hardfloat \
+    designs/rocket4/verilog.sha256 "$share/"
+(cd "$share" && sha256sum targets.json verilog.sha256 > SHA256SUMS)
+rm -rf "$W"
+}
+
 for d in "${DESIGNS[@]}"; do
     case $d in
         picorv32) picorv32 ;;
         c906) c906 ;;
-        *) echo "unknown design $d (picorv32, c906)" >&2; exit 2 ;;
+        rocket4) rocket4 ;;
+        *) echo "unknown design $d (picorv32, c906, rocket4)" >&2; exit 2 ;;
     esac
 done

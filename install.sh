@@ -4,8 +4,8 @@
 #
 # Build the native form into $HFIM_SIM_RTL, without root: Verilator 5.030
 # (the release the image's base carries) from source into
-# $HFIM_SIM_RTL/verilator, then the testbenches with it (PicoRV32 and
-# openC906, scripts/build_design.sh, as the image). `hfim sim install --path <this
+# $HFIM_SIM_RTL/verilator, then the testbenches with it (PicoRV32, openC906
+# and rocket4, scripts/build_design.sh, as the image). `hfim sim install --path <this
 # checkout>` runs it with HFIM_RUNTIME=native and sets HFIM_SIM_RTL.
 #
 # Needs git, g++, make, autoconf, flex, bison, perl, patch and python3.

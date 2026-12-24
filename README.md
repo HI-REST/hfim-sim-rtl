@@ -1,7 +1,7 @@
 # hfim-sim-rtl
 
-HFIM's RTL simulator package: two CPU designs, PicoRV32 and openC906,
-verilated with Verilator, and HFIM's testbench for each, which injects one
+HFIM's RTL simulator package: three CPU designs, PicoRV32, openC906 and
+rocket4 (four Rocket cores, 0.9.0), verilated with Verilator, and HFIM's testbench for each, which injects one
 fault at a clock cycle into a state element of the design (a flip-flop or a
 register-file word), a word of one of openC906's memories (its L1 caches
 among them, 0.7.0) or the testbench's RAM. It is the package of
@@ -11,6 +11,7 @@ HFIM's [RTL backend](https://github.com/HI-REST/hfim/blob/main/docs/backends/rtl
 |---|---|
 | Designs | [PicoRV32](https://github.com/YosysHQ/picorv32) at `ef203c2b0a3fb793280f5114941416c425c5b461`, default parameters (RV32I), `designs/picorv32/picorv32.v` (ISC): `archs.riscv32`, board `hfim-rtl-picorv32` |
 | | [openC906](https://github.com/T-Head-Semi/openc906) at `b0c06eb1f8b3bae663bd8b87eac89ff48e68a57f`, default configuration (RV64GC, FPU, 32 KiB I$ and D$, Sv39), `designs/c906/openc906/` (Apache-2.0): `archs.riscv64`, board `hfim-rtl-c906` (0.4.0) |
+| | rocket4: [Rocket Chip](https://github.com/chipsalliance/rocket-chip) at `052ab7b5bfc43d21022399bdb3561874286a3eaa`, its `TestHarness` of four RV64GC Rocket cores (32 KiB 8-way I$ and D$ each, coherent through a broadcast hub, no L2, 256 MiB DRAM), generated SystemVerilog in `designs/rocket4/verilog/` (Apache-2.0 and BSD-3-Clause): `machines.hfim-rtl-rocket4`, board `hfim-rtl-rocket4` (0.9.0) |
 | Verilator | 5.030, image `verilator/verilator@sha256:f95cdc070ef5de2f6b0feb913dc4b708a140baa8b582cbc2654f2251938d2a1f` |
 | Forms | docker: image `hfim-sim-rtl:<version>`; native: Verilator built from source and the testbench, under `$HFIM_SIM_RTL` |
 | Testbench contract | protocol 1, [PROTOCOL.md](PROTOCOL.md); `--batch` runs many faults in one process; `--checkpoints` starts a fault from the golden's checkpoints (0.4.0); every fault record says whether the run's state at its end is the golden's, `fault.state_equal_at_end` (0.5.0); memory faults, `memory:ADDR:SIZE:BITS:CYCLE:MODEL`, and the golden's `sp_min` and RAM read trace (0.6.0); openC906's memories as targets, one per memory with its family, and the golden's line trace of the L1 caches, `--cache-trace` (0.7.0); openC906's D-cache on: devices strong order and not cacheable, the result read through the D-cache, its line layout, dirty bits and check, and the golden's MHCR, `--mhcr-trace` (0.8.0) |
@@ -19,7 +20,7 @@ HFIM's [RTL backend](https://github.com/HI-REST/hfim/blob/main/docs/backends/rtl
 
 ```sh
 hfim sim install rtl            # the newest release
-hfim sim install rtl@0.8.0      # one version
+hfim sim install rtl@0.9.0      # one version
 ```
 
 In a campaign repository `hfim setup` installs the version its template
@@ -69,6 +70,8 @@ The native form has the same files under its prefix instead of `/opt/hfim-rtl`.
 - `/opt/hfim-rtl/share/picorv32/targets.json`: the fault targets, and `SHA256SUMS` with its hash and the design's.
 - `/opt/hfim-rtl/bin/hfim-rtl-c906`: the openC906 testbench (`tb/tb_c906.cpp`).
 - `/opt/hfim-rtl/share/c906/targets.json`: its targets, and `SHA256SUMS`, the file list, the patch and openC906's licence.
+- `/opt/hfim-rtl/bin/hfim-rtl-rocket4`: the rocket4 testbench (`tb/tb_rocket4.cpp`, 0.9.0).
+- `/opt/hfim-rtl/share/rocket4/targets.json`: its 124 targets (x1 to x31 of each core), `SHA256SUMS`, the generated Verilog's `verilog.sha256` and the three licences.
 
 The targets are the variables the design assigns with a non-blocking assignment, from
 Verilator's own AST (`scripts/state_elements.py`), minus the simulation-only registers in
@@ -149,15 +152,47 @@ flip-flops; the caches are drawn by HFIM's `fault: cache_l1i` and
 `cache_l1d` (PROTOCOL.md, Caches). `scripts/dead_elements.sh c906`
 finds the dead targets with Yosys, as for PicoRV32.
 
+## rocket4
+
+`designs/rocket4/verilog/` is Rocket Chip's own output for
+`designs/rocket4/HfimConfigs.scala` (`HfimRocket4Config`: the study's
+4-core U54-like system without the TileLink monitors, 256 MiB DRAM),
+committed so that building needs only Verilator and a C++ compiler: no JVM,
+mill or firtool. `designs/rocket4/generate.sh <workdir>` regenerates it from
+the pinned commits (it needs a JDK 17, mill 0.11.1, firtool 1.62.1 and dtc)
+and gives the same files, `designs/rocket4/verilog.sha256`, which the build
+checks. `designs/rocket4/rocket4.vlt` makes public only what the testbench
+touches: the four integer register files (the targets) and, read only, the
+write-back stages, the D-cache arrays and pending stores, the hub's trackers,
+the DRAM and the MMIO memory.
+
+The design is chosen by the board, not the arch (two designs are riscv64):
+`machines.hfim-rtl-rocket4` in the manifest, read by hfim 1.26.0 and newer;
+the package needs that core (PROTOCOL.md, Design selection by machine). The
+targets are x1 to x31 of each core (`"core"`, `"arch_reg"`); a run ends at
+the retirement of `--exit-addr` (Zephyr's `fim_exit`, a `wfi` loop) or the
+exit device, a crash is the retirement of `--crash-addr` (`z_fatal_error`)
+or a trap before the core has a handler, and `observed` is read coherently
+(the D-cache that holds the line Dirty, else the DRAM). `tests/rocket4/`
+holds the map test, a one-cycle flip, and zephyr_pi built for rocket4 with
+its overlay (`tests/rocket4/zephyr/`).
+
+Measured (0.9.0, native, Xeon Gold 5416S, load 58-65 from other users'
+jobs): the rocket4 build 57-63 s of Verilator walltime at 6 jobs, a
+4,585,304-byte testbench; the zephyr_pi golden 6,107,119 cycles in 309 s
+(19.8k cycles/s; 48.7k at load 2 in the study), 531 MB resident (the DRAM
+array and the program's image); with `--checkpoints-out`, 437 s and a
+15.3 MB file of 47 checkpoints. Native and docker print the same record.
+
 ## Try the testbench
 
 From the directory that holds this checkout (the image is built), the standalone program
 of `tests/` sums 32 words and writes the result to the testbench's MMIO word:
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.9.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --program /p/sum.hex
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.9.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --program /p/sum.hex --max-cycles 7410 --fault 'cpuregs[10]:4:300:bitflip'
 ```
 
@@ -171,7 +206,7 @@ PROTOCOL.md). HFIM runs one such process per worker:
 
 ```sh
 printf 'cpuregs[10]:4:300:bitflip\nreg_next_pc:31:300:bitflip\n' | \
-    docker run -i --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 \
+    docker run -i --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.9.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --batch --program /p/sum.hex --max-cycles 7410
 ```
 
@@ -186,7 +221,7 @@ state is the golden's again at one of the next `M` checkpoints stops there
 with the golden's end, the record the run to the end prints (PROTOCOL.md):
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 sh -c '
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.9.0 sh -c '
     b=/opt/hfim-rtl/bin/hfim-rtl-picorv32
     $b --program /p/sum.hex --checkpoints-out /tmp/ck > /dev/null
     $b --program /p/sum.hex --max-cycles 7410 --fault "decoded_imm:7:300:bitflip" \
@@ -220,7 +255,7 @@ end. The record reports the address and the access before and after
 (PROTOCOL.md, Memory faults):
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.9.0 \
     /opt/hfim-rtl/bin/hfim-rtl-picorv32 --program /p/sum_riscv32.elf --max-cycles 8510 \
     --init-addr 0x30 --observe 0x2e4:4 --fault memory:0x264:4:4:63:bitflip
 ```
@@ -260,7 +295,7 @@ line's bytes in the data array, checked at the end against the RAM
 `x_aq_spsram_2048x32_0.x_aq_f_spsram_2048x32.ram0.mem`):
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.9.0 \
     /opt/hfim-rtl/bin/hfim-rtl-c906 --program /p/sum_riscv64.elf --max-cycles 17020 \
     --init-addr 0x80000070 --observe 0x80000250:4 \
     --fault x_cpu_top.x_aq_top_0.x_aq_core.x_aq_ifu_top.x_aq_ifu_icache.x_aq_ifu_icache_data_array.x_aq_spsram_2048x32_0.x_aq_f_spsram_2048x32.ram0.mem[11]:2:1300:bitflip
@@ -317,7 +352,7 @@ lines, 505 dirty, 41,004 stored bytes). A flip in the dirty line that holds
 `sum`'s `result`, after the store, is an sdc that the RAM never held:
 
 ```sh
-docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.8.0 \
+docker run --rm --name rtl_hfim_try -v "$PWD/hfim-sim-rtl/tests:/p:ro" hfim-sim-rtl:0.9.0 \
     /opt/hfim-rtl/bin/hfim-rtl-c906 --program /p/c906/sum_mhcr7f.elf --max-cycles 20000 \
     --init-addr 0x8000003c --observe 0x80000250:4 \
     --fault 'x_cpu_top.x_aq_top_0.x_aq_core.x_aq_lsu_top.x_aq_dcache_top.x_aq_dcache_data_array_bank0.x_aq_spsram_1024x64.x_aq_f_spsram_1024x64.RAM_DIN_VEC[4].ram_instance.mem[74]:0:1485:bitflip'
@@ -344,6 +379,7 @@ costs nothing measurable; `--cache-trace` and `--mhcr-trace` added 0.3 s (one ru
 | `install.sh` | the native form |
 | `designs/picorv32/` | the design, its licence, the target exclusions, the dead targets (`dead.txt`), the GPR names (`arch_regs.txt`) and the testbench's view of the core for Yosys (`tb_env.v`) |
 | `designs/c906/` | openC906 (vendored), its file list, the wrapper `c906_top.sv`, the patches, the exclusions, the dead targets, the GPR names (`arch_regs.txt`) and the family of each memory (`memories.txt`) |
-| `tb/tb_picorv32.cpp`, `tb/tb_c906.cpp`, `tb/checkpoint.h` | the testbenches, and their checkpoints |
+| `designs/rocket4/` | rocket4: the generated Verilog (`verilog/`, `verilog.sha256`), its configuration and `generate.sh`, the `.vlt` and the licences (`LICENSE.SiFive`, `LICENSE.Berkeley`, `LICENSE.hardfloat`) |
+| `tb/tb_picorv32.cpp`, `tb/tb_c906.cpp`, `tb/tb_rocket4.cpp`, `tb/checkpoint.h` | the testbenches, and their checkpoints |
 | `scripts/` | the build both forms share, the target enumeration and the dead-target generation (`dead_elements.sh`) |
 | `tests/` | a standalone program for a quick check, `sum_riscv32.elf` and `sum_riscv64.elf` (HFIM's `sum` for PicoRV32 and openC906), `c906/` (sum, uart, mmult and ways with the D-cache off and on, their sources and `build.sh`) and `test_testbench.py`, the testbenches' own checks (`HFIM_SIM_RTL=<prefix> python3 -m pytest tests`) |

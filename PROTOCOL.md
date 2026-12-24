@@ -1,12 +1,15 @@
 # Testbench contract, protocol 1
 
 `hfim-rtl-<design>` runs one program from reset with at most one fault and
-prints one JSON object as the last line of its stdout. The package has two
+prints one JSON object as the last line of its stdout. The package has three
 designs, each a testbench of its own with this contract: `hfim-rtl-picorv32`
-(the manifest's `archs.riscv32`) and `hfim-rtl-c906` (`archs.riscv64`, 0.4.0;
-[openC906](#openc906)). HFIM runs the one its campaign's `arch` names
-(riscv32 when it names none), and the campaign's board must be that arch's
-`machine`. HFIM reads it with
+(the manifest's `archs.riscv32`), `hfim-rtl-c906` (`archs.riscv64`, 0.4.0;
+[openC906](#openc906)) and, 0.9.0, `hfim-rtl-rocket4` (`machines.hfim-rtl-rocket4`,
+four Rocket cores; [rocket4](#rocket4)). HFIM runs the one its campaign's
+board names when the board is a key of the manifest's `machines` (0.9.0,
+[Design selection](#design-selection-by-machine)), else the one its `arch`
+names (riscv32 when it names none), and the campaign's board must be that
+arch's `machine`. HFIM reads it with
 `fim/core/rtl_protocol.py`. The manifest's `protocol: 1` names this contract.
 With `--batch` (0.3.0, the manifest's `batch: true`) one process runs fault
 after fault and prints one such object per fault (see [Batch mode](#batch-mode)).
@@ -25,7 +28,9 @@ devices strongly ordered and not cacheable ([openC906](#openc906)), reads
 `observed` through the D-cache, gives the D-cache's line layout, dirty bits
 and check and the `cache_line` of a D-cache fault, and adds the golden's
 MHCR trace ([D-cache and MHCR](#d-cache-and-mhcr-openc906)); every PicoRV32
-record is the one 0.7.0 prints, byte for byte.
+record is the one 0.7.0 prints, byte for byte. 0.9.0 adds the design
+`rocket4` and its fields, still protocol 1 ([Why protocol 1](#why-protocol-1));
+every PicoRV32 and openC906 record is the one 0.8.0 prints, byte for byte.
 
 ## Command line
 
@@ -841,3 +846,320 @@ the fill does; the same flip in the RAM word at 1485 is never read.
 
 An I-cache word's `cache_line` is 0.7.0's (no `bit`, no `dirty`). A fault in
 a tag or dirty word has none.
+
+## rocket4
+
+`hfim-rtl-rocket4` (0.9.0, the manifest's `machines.hfim-rtl-rocket4`,
+board `hfim-rtl-rocket4`) is this contract on four Rocket cores: Rocket
+Chip's `TestHarness` (`designs/rocket4/`, generated from rocket-chip
+052ab7b, NOTICE.md) of a 4-core RV64GC system, each core with a 32 KiB 8-way
+I-cache and D-cache (64 sets of 64-byte lines), the D-caches coherent through
+a TileLink broadcast hub, no L2, no TileLink protocol monitors. The cores
+share one clock: a cycle names one instant of the whole machine. Every
+option above means the same; what differs, and what is new, follows.
+
+### Command line
+
+```text
+hfim-rtl-rocket4 --program <elf|-> [--max-cycles N] [--init-addr A] [--exit-addr A]
+                 [--crash-addr A] [--observe ADDR:SIZE]... [--fault TARGET:BIT:CYCLE:bitflip]
+                 [--arrival-addr A] [--dcache-check] [--checkpoints-out <file|-> [--checkpoint-count N]]
+                 [--checkpoints <file|-> [--early-stop M]] [--gprs] [--trace-retire]
+hfim-rtl-rocket4 --batch --program <elf|-> [--max-cycles N] [--init-addr A] [--exit-addr A]
+                 [--crash-addr A] [--observe ADDR:SIZE]... [--checkpoints <file|-> [--early-stop M]]
+hfim-rtl-rocket4 --list-targets
+```
+
+| Option | Meaning |
+|---|---|
+| `--program` | a 64-bit RISC-V ELF, every PT_LOAD segment inside the DRAM (no hex form) |
+| `--init-addr` | the address whose first retirement by any core is `fim_init_cycle` (each core's own first one is in `cores`) |
+| `--exit-addr` | the address whose first retirement by any core ends the run as `completed` (Zephyr's `fim_exit` is a `wfi` loop and writes no device) |
+| `--crash-addr` | the address whose first retirement by any core ends the run as `crash` (the program's fatal handler, Zephyr's `z_fatal_error`); with it, a trap is a crash only before the core has a handler (below) |
+| `--arrival-addr` | a run without a fault and without `--checkpoints`: every retirement of the address, by any core, in `arrivals` (the instants of `injection_mode: breakpoint`, `inject_at_symbol`) |
+| `--dcache-check` | a run without a fault and without `--checkpoints`: the proof of the `observed` reading, in `dcache_check` (below) |
+| `--gprs` | add `gprs`, x1 to x31 of every core at the end (the map test; HFIM does not use it) |
+| `--trace-retire` | print `retire <cycle> <core> <pc>` on stderr for every instruction a core retires (not used by HFIM) |
+| `--list-targets` | print the target list (no names file: the targets are fixed) |
+
+`--read-trace`, `--sp-min`, `--ram-trace`, `--cache-trace`, `--mhcr-trace`
+and memory faults are openC906's and PicoRV32's: rocket4 refuses them (exit 2,
+or an error line in batch mode). The only fault model is `bitflip`:
+`stuck0` and `stuck1` are refused the same way
+(`rocket4 takes bit flips only, got stuck0`).
+
+### The machine
+
+| Address | What |
+|---|---|
+| `0x10000` | the boot ROM: every core starts there at reset and jumps to `0x80000000` with `a0` its hart id and `a1` the ROM's device tree |
+| `0x2000000` | CLINT (msip, mtimecmp per hart, mtime); mtime counts one tick every 100 cycles |
+| `0xc000000` | PLIC (no interrupt source is wired) |
+| `0x60000000` | UART, a 16550 subset with registers 4 bytes apart (`reg-shift` 2, as PolarFire's MMUART): bytes written to THR (`0x60000000`) go to `uart` (not while LCR.DLAB, `0x6000000c` bit 7, is set), LSR (`0x60000014`) reads `0x60` |
+| `0x60000800` | exit device (sifive_test, as the other designs' `0x100000`): `0x5555` ends the run `completed` with exit code 0, `(code << 16) \| 0x3333` with `code`, any other value as `crash` (`sifive_test write 0x..`) |
+| `0x80000000` | DRAM, `ram_size` bytes (the manifest's `machines.hfim-rtl-rocket4.ram_size`) |
+
+The UART and the exit device are words of the design's 4 KiB MMIO memory
+at `0x60000000` (uncached; the rest of it is plain memory), read by the
+testbench at its write port. Any address outside the map is an access fault
+of the core that makes it.
+
+The ELF is written into the DRAM before reset. When it loads nothing in
+`[0x80000000, 0x8000000c)` and its entry is not `0x80000000`, the testbench
+writes there a jump to the entry, `auipc t0, %hi; addi t0, t0, %lo; jalr
+x0, 0(t0)` (12 bytes, only `t0` changed: `a0` and `a1` reach the entry as
+the boot ROM set them), so a program linked elsewhere (zephyr_pi at
+`0x81200000`) needs no boot code of its own. Cycle 0 is the first rising
+edge with `reset` low, after 40 reset cycles.
+
+### Cores and the target list
+
+Core `k` is the core whose hart id (`mhartid`) is `k`, 0 to 3: the tile
+`ldut.tile_prci_domain` for 0 and `ldut.tile_prci_domain_<k>` for 1 to 3
+(proven by the map test, `tests/rocket4/`). A target belongs to one core.
+
+`share/rocket4/targets.json` (also `--list-targets`) holds the 4 x 31
+integer registers and nothing else, core by core, x1 to x31:
+
+```json
+{"name": "ldut.tile_prci_domain_2.element_reset_domain_rockettile.core.rf_ext.Memory[21]", "width": 64, "kind": "flop", "core": 2, "arch_reg": "x10"}
+```
+
+Rocket's integer register file is a memory of 31 words of 64 bits
+(`rf_31x64`, `RocketCore.scala:1350`), and every port of it takes the
+register's index inverted (`rf(~addr(4,0))`): `xN` is `Memory[31 - N]`
+(x1 is `Memory[30]`, x31 is `Memory[0]`; x0 is not stored). `kind` is `flop`,
+as PicoRV32's register-file words. `core` (new, 0.9.0) is the core's number
+and `arch_reg` the register, so a fault on register xN of core k is the
+target whose `core` is k and whose `arch_reg` is xN. A fault names its
+target by `name`, as on the other designs:
+`ldut.tile_prci_domain_2.element_reset_domain_rockettile.core.rf_ext.Memory[21]:5:1200:bitflip`.
+
+The bit is XORed once right after the rising edge of `CYCLE`, and the model
+is evaluated again before the next edge, so every read of the register
+after that edge, the first one included, sees it (`tests/rocket4/`: a flip
+that lasts one cycle is seen by exactly the one read made in it). Other
+targets of the design (flip-flops, caches, memories, float registers) are
+not in this version.
+
+### The record
+
+```json
+{"protocol": 1, "status": "completed", "crash_reason": null, "exit_code": 0,
+ "cycles": 6106900, "max_cycles": 12213800, "fim_init_cycle": 196257, "mmio_result": null,
+ "fim_init_core": 1, "exit_core": 1,
+ "cores": [{"core": 0, "instret": 1234567, "fim_init_cycle": null, "fim_init_instret": null},
+           {"core": 1, "instret": 2345678, "fim_init_cycle": 196257, "fim_init_instret": 54321}, ..],
+ "uart": "*** Booting Zephyr OS ..",
+ "observed": {"0x812080d8": "3331..."},
+ "fault": {"target": "ldut...Memory[21]", "bit": 5, "cycle": 1200, "model": "bitflip", "width": 64,
+           "core": 2, "arch_reg": "x10", "applied": true, "before": "0x..", "after": "0x..",
+           "reapplied": 0, "instret": 345, "state_equal_at_end": false}}
+```
+
+(Numbers for the shape only.) The fields of the other designs keep their
+meaning; what rocket4 adds or fixes:
+
+| Field | Meaning |
+|---|---|
+| `fim_init_cycle` | the cycle of the first retirement of `--init-addr` by any core; `null` without `--init-addr` or when no core reaches it |
+| `fim_init_core` | the core of that retirement (the lowest core when two retire it on the same edge); `null` with `fim_init_cycle` |
+| `exit_core` | the core that ended the run: the one that retired `--exit-addr` or `--crash-addr`, wrote the exit device or took the trap that is the crash; `null` on a timeout |
+| `cores` | one entry per core, by core number: `instret` the instructions it retired, `fim_init_cycle` and `fim_init_instret` the cycle of its own first retirement of `--init-addr` and its count with it (`null`: it never retired it) |
+| `uart` | the bytes written to the UART's THR |
+| `exit_code` | the exit device's code; at the retirement of `--exit-addr`, `a0` (x10) of the exiting core after that edge as a signed 32-bit number (Zephyr's `fim_exit(code)`); `null` on a crash or a timeout |
+| `mmio_result` | always `null` |
+| `fault.core`, `fault.arch_reg` | the target's `core` and `arch_reg` (after `width`) |
+| `fault.instret` | the instructions the fault's core retired at the rising edges up to and including the fault's cycle's (after `reapplied`, as openC906's) |
+| `arrivals` | with `--arrival-addr`: `[[cycle, core], ..]`, every retirement of the address, in cycle order and core order within a cycle, from cycle 0 (a campaign keeps those in its window); at most 65536, then `"arrivals_truncated": true` |
+| `gprs` | with `--gprs`: `[{"x1": "0x..", .., "x31": "0x.."}, ..]`, one object per core |
+
+An instruction retires when it leaves Rocket's write-back stage valid and
+neither replayed nor excepting (`wb_valid`, the CSR file's `io_retire`); the
+testbench reads `wb_valid` and `wb_reg_pc` of each core before every rising
+edge, and an instruction retired at cycle `N` retires on the edge of `N`.
+
+### End of the run
+
+The testbench checks, after every rising edge, in this order:
+
+1. the exit device: a write to it ends the run at that cycle (`completed`,
+   or `crash` on an unknown value); `exit_core` is the core whose store it
+   was (the last core whose TileLink A channel carried a put to the exit
+   device's address);
+2. a trap: a core whose write-back stage takes an exception (not an
+   interrupt: `mcause` bit 63 clear) at that edge. Without `--crash-addr`
+   every exception is a crash, as on openC906 (a bare-metal program has no
+   handler). With `--crash-addr` it is a crash only when the core's `mtvec`
+   still holds its reset value, 0: the program has not installed a handler
+   (under Zephyr a trap is normal: an ecall, a timer interrupt, a page of
+   the stack). `crash_reason` is `trap before a handler: <cause> (mcause
+   <n>) on core <k>` or, without `--crash-addr`, `trap: <cause> (mcause
+   <n>) on core <k>`;
+3. `--crash-addr` retired by a core: `crash`, `crash_reason`
+   `fatal handler 0x.. on core <k>`;
+4. `--exit-addr` retired by a core: `completed`.
+
+Two at once on one edge: the first in this order; within one, the lowest
+core. A run that reaches `--max-cycles` is a `timeout` (`exit_core`
+`null`), whatever its cores are doing (one of them spinning in `wfi` is
+not an end: only the four ends above are). So with `--crash-addr` a trap
+taken inside the program's handler (Zephyr saving its context on a
+corrupted sp, trapping again and again without reaching `z_fatal_error`)
+is no crash: the run goes on to `--max-cycles`, a `timeout`, by this
+definition (a nested trap is not detected).
+
+A checkpoint file whose golden ended by `timeout` (it ran with a smaller
+`--max-cycles`) gives no golden end to a fault run: rocket4 does not early
+stop from it and runs the fault-free program itself for
+`state_equal_at_end`, as with no file (its checkpoints still serve as
+starting points).
+
+### The observed value
+
+`observed` is what a load would read at the end: for each byte, the line
+of a core's D-cache that holds it in the TileLink state Dirty (at most one
+can: Dirty is exclusive), else the DRAM. A line in Branch or Trunk is clean,
+equal to the DRAM (`dcache_check` proves it, below). Then the stores each
+core has committed but not yet written into its data array (Rocket's
+`pstore2`, then a held `pstore1`) are laid on, in that order. A line a core
+is releasing (a write-back of a Dirty victim, or a probe's answer with data)
+stays Dirty in its tags, and its data array holds it, until the meta write
+that ends the release (the core takes no grant meanwhile), so it is read
+from that core until then. After that meta write the data is on its way to
+the DRAM and no cache holds it Dirty: for a write-back until the core gets
+its ReleaseAck (`release_ack_wait`, the line `release_ack_addr`; the hub
+acknowledges once the DRAM has the put), for a probe's answer while a hub
+tracker is busy with the line. Then the DRAM may be stale, and when such a
+line holds an observed byte the record says so after `observed` (0.9.0):
+
+```json
+"observed_pending": {"stores": 1, "releases": 0}
+```
+
+(absent: nothing pending). A program needs no cache flush before
+`fim_exit`. The D-cache's layout, as the testbench reads it
+(`designs/rocket4/` generated Verilog): the tag array
+`rockettile_dcache_tag_array_64x176`, word `set`, way `w` in bits `22w` to
+`22w + 21`: bits 0-19 the tag (physical address bits 31:12), 20-21 the
+state (0 Nothing, 1 Branch, 2 Trunk, 3 Dirty); the data array
+`rockettile_dcache_data_arrays_0_512x512`, word `set << 3 | (addr >> 3 & 7)`,
+way `w` in bits `64w` to `64w + 63`, little-endian.
+
+`--dcache-check` (golden only) adds, after `observed`:
+
+```json
+"dcache_check": {"valid": 210, "clean": 120, "dirty": 90, "equal": 210,
+                 "stored": {"bytes": 5000, "equal": 5000},
+                 "cores": [{"valid": 60, "clean": 30, "dirty": 30, "equal": 60}, ..]}
+```
+
+every line valid at the end in each core's D-cache, `clean` and `dirty` of
+`valid`, against what it should hold: a clean line the DRAM at its address,
+a dirty line the stores of all cores, that is the DRAM at reset with every
+store any core wrote into its data array applied in cycle order (its
+`pstore` drain: address, data and byte mask, AMOs and SCs included), never
+the refills. `equal` counts the lines that hold exactly that, all 64 bytes.
+`stored` reads every DRAM byte the cores stored as `observed` reads it,
+against the last store to it, pending stores counted.
+
+### Checkpoints and early stop
+
+The options and the file are those of [Checkpoints](#checkpoints), but
+the interval starts at 65536 cycles instead of 1 (and doubles as there):
+a save copies the whole model, the 256 MiB DRAM array among it (zephyr_pi:
+131072 cycles, 47 checkpoints, a file of about 15 MB). What rocket4
+encodes:
+
+- the model: Verilator's `--savable` stream, the DRAM array among its
+  variables. Checkpoint 0 holds its 8-byte words that are not zero, every
+  later one (and the end's) the words that differ from checkpoint 0's, each
+  `[u32 index, u64 word]` in index order: equal states encode to equal bytes.
+- the testbench: the cycle counters of every core (`cores`), `fim_init`,
+  the UART and LCR, the last core that put to the exit device, the
+  incremental DRAM hash (below). Not the arrivals nor the stores that
+  `--dcache-check` follows: both are refused with `--checkpoints`.
+
+**Early stop** compares in two levels. At each golden checkpoint after a
+bit flip (at most `--early-stop M` of them) the cheap state is compared
+first: the 4 register files, each core's `wb_reg_valid` and `wb_reg_pc`
+and the DRAM's hash (a sum over its words, kept up to date from its write
+port every cycle), against the golden's at that checkpoint. Only when it is
+equal is the whole state compared, byte for byte: the model's encoding,
+the testbench's and the hash of both, as on the other designs; at most 3
+such comparisons a run (each copies the model, the DRAM included). The
+cheap state never makes a fault masked: equal on it and different in a
+dirty D-cache line is the case G0 measured (a fault equal on it ended
+with another DRAM). `checkpoint` gets `"full": n`, the whole-state
+comparisons made, after `compared` (the checkpoints whose cheap state was
+compared).
+
+### Batch mode
+
+As on the other designs: one model a line, built new (a new context and
+`VTestHarness`, the DRAM loaded again), the same record as `--fault` gives.
+
+## Design selection by machine
+
+0.9.0. Two designs are riscv64 (openC906 and rocket4), so an arch no longer
+names one design. The manifest keeps `archs` as 0.8.0 wrote it (riscv32
+PicoRV32, riscv64 openC906) and adds `machines`, keyed by board name:
+
+```yaml
+machines:
+  hfim-rtl-rocket4:
+    arch: riscv64
+    design: rocket4
+    cores: 4
+    binary: rocket4        # the key of runtime.<form>.binary
+    targets: share/rocket4/targets.json
+    ...
+```
+
+A core that reads `machines` (1.26.0) picks the design so:
+
+1. the campaign's board (its board.yaml's `board.name`) is a key of
+   `machines`: that entry is the design. The campaign's `arch`, when
+   stated, must be the entry's `arch`;
+2. otherwise `archs.<arch>` as before, and the board must be its `machine`.
+
+So a campaign that runs openC906 today (board `hfim-rtl-c906`, or no
+board, arch riscv64) gets `archs.riscv64`, openC906, with nothing changed.
+
+**A core before 1.26.0 never runs a rocket4 campaign.** Such a core reads
+neither `machines` nor `runtime.<form>.binary.rocket4`; for a rocket4
+campaign (arch riscv64) it would take `archs.riscv64`, openC906. Three
+things stop it, each on its own:
+
+1. the manifest's `core: ">=1.26.0,<2"`: an older core refuses the whole
+   0.9.0 package when it resolves it (`hfim-sim-rtl@0.9.0 requires hfim
+   >=1.26.0,<2, this core is 1.25.1`), before any design is chosen; it keeps
+   0.8.0, whose records are 0.9.0's for PicoRV32 and openC906;
+2. were the pin edited out: an older core checks the campaign's board
+   against the arch's `machine` when the package has more than one arch
+   (hfim 1.21.0 and newer, `_check_board`), and `hfim-rtl-rocket4` is not
+   `archs.riscv64.machine` (`hfim-rtl-c906`): `board 'hfim-rtl-rocket4' is
+   not the riscv64 design of hfim-sim-rtl@0.9.0`;
+3. a rocket4 campaign that states `num_cores: 4` is refused by every core
+   before 1.26.0 on the RTL backend (`num_cores: 4; the RTL design has one
+   core.`).
+
+## Why protocol 1
+
+rocket4 adds fields and options to protocol 1; it does not bump to 2.
+
+- The single-core designs must print the records 0.8.0 prints, byte for
+  byte, `"protocol": 1` included. A protocol 2 for the package would change
+  every one of them, or need a protocol per design, which the manifest's
+  `protocol` key, as every core before 1.26.0 reads it, cannot say.
+- A bump guards nothing the core pin does not: a core before 1.26.0 never
+  reads a rocket4 record (Design selection above). A core that reads
+  rocket4's fields is a core that knows them.
+- Every rocket4 difference is new (`cores`, `fim_init_core`, `exit_core`,
+  `arrivals`, `dcache_check`, `observed_pending.releases`, `fault.core`,
+  `fault.arch_reg`) or comes with a new option (`--exit-addr`,
+  `--crash-addr`, `--arrival-addr`): a field that keeps its name keeps its
+  meaning, read across cores (`fim_init_cycle` is the first retirement by
+  any core, which on one core is the old one; `observed` is what a load
+  reads, as openC906's since 0.8.0). That is how 0.3.0 to 0.8.0 grew
+  protocol 1.
